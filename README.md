@@ -27,20 +27,25 @@ On your own threads:
 ./target/release/mimetic app              # opens the app window, starting the daemon if needed
 ```
 
-### Drops on your chats (macOS)
+### The Mac app
 
-```sh
-./target/release/mimetic app      # the daemon has to be running
-mac/build.sh                      # builds and opens "Mimetic Drops.app" (needs Xcode command line tools)
-```
+Download `Mimetic-<version>.dmg` from Releases, open it and drag Mimetic into Applications. It's a
+menu-bar app with the watcher inside it, so there's nothing to run in Terminal. On first open it
+shows the dashboard and Settings, where you can connect Claude Code and Codex (adds the hooks),
+add optional API keys (saved in your Keychain) and turn on "Open at login". Until the app is
+signed with a Developer ID, macOS blocks the first open: go to System Settings > Privacy &
+Security and click Open Anyway.
 
-A drop icon appears in the menu bar and a small tray in the bottom-right corner. Drag the drop
-out of the tray onto any chat (a T3 Code thread, Claude Code in a terminal, Codex). Mimetic reads
-the chat's text through Accessibility to work out which thread it is; if it can't tell, it asks
-with a short list. The drop then stays pinned to that spot on that window, colored by the
-thread's state, and hides when another window covers it. Hover for its name, click for its
-to-dos and draft, right-click to change or detach it, and press ⌥⌘M to show every drop's name.
-Drops are saved in `~/Library/Application Support/mimetic/drops.json`.
+Build it yourself with `mac/package.sh` (Xcode and Rust needed; Apple silicon). It writes
+`mac/build/Mimetic.app` and `mac/build/Mimetic-<version>.dmg`, and signs and notarizes them when
+`DEVELOPER_ID` and `NOTARY_PROFILE` are set.
+
+**Drops on your chats.** A tray in the bottom-right corner holds a liquid-metal drop. Drag it
+onto any chat (a T3 Code thread, Claude Code in a terminal, Codex). Mimetic reads the chat's text
+through Accessibility to work out which thread it is, and asks with a short list when it can't
+tell. The drop then stays pinned to that spot on that window, colored by the thread's state, and
+hides when another window covers it. Hover for its name, click for its to-dos and draft,
+right-click to change or detach it, and press ⌥⌘M to show every drop's name.
 
 ### The app
 

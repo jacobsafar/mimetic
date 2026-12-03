@@ -1,4 +1,4 @@
-// Mimetic Drops: liquid-metal drops that sit on your chat windows (T3 Code, Claude Code, Codex,
+// Mimetic for macOS: a menu-bar app that runs the watcher and puts liquid-metal drops on your chat windows (T3 Code, Claude Code, Codex,
 // a terminal). Switch drops on from the menu bar, drag one out of the tray and drop it on a chat.
 // Mimetic reads the chat's text to work out which thread it is (or asks you), then the drop stays
 // pinned to that window, colored by the thread's state. Hover for its name, click for its to-dos,
@@ -7,7 +7,10 @@
 import AppKit
 import ApplicationServices
 import Carbon.HIToolbox
+import Security
+import ServiceManagement
 import SwiftUI
+import WebKit
 
 // MARK: - Daemon
 
@@ -47,6 +50,99 @@ enum Daemon {
         guard let (d, _) = try? await session.data(for: req),
               let r = try? JSONDecoder().decode(MatchResp.self, from: d) else { return nil }
         return r.candidates
+    }
+}
+
+// MARK: - The watcher inside the app
+
+/// Mimetic.app carries the Rust daemon at Contents/MacOS/mimetic and runs it while the app runs.
+/// If a daemon is already listening (say one started from Terminal), the app uses that instead.
+enum Backend {
+    static var proc: Process?
+    static var binary: URL? { Bundle.main.url(forAuxiliaryExecutable: "mimetic") }
+    static var log: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("mimetic.log")
+    }
+    static var owned: Bool { proc?.isRunning == true }
+
+    static func healthy() async -> Bool {
+        guard let u = URL(string: "\(base)/health"), let (d, r) = try? await Daemon.session.data(from: u) else { return false }
+        return (r as? HTTPURLResponse)?.statusCode == 200 && String(decoding: d, as: UTF8.self) == "ok"
+    }
+
+    /// Start the bundled daemon unless one is already up. Keys come from the Keychain.
+    static func ensure() async {
+        if await healthy() { return }
+        start()
+    }
+
+    static func start() {
+        guard !owned, let bin = binary else { return }
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = ["daemon"]
+        var env = ProcessInfo.processInfo.environment
+        for k in Keys.names { if let v = Keys.get(k), !v.isEmpty { env[k] = v } }
+        p.environment = env
+        if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
+        if let h = try? FileHandle(forWritingTo: log) {
+            h.seekToEndOfFile()
+            p.standardOutput = h
+            p.standardError = h
+        }
+        try? p.run()
+        proc = p
+    }
+
+    static func stop() {
+        proc?.terminate()
+        proc?.waitUntilExit()
+        proc = nil
+    }
+
+    static func restart() {
+        stop()
+        start()
+    }
+
+    /// Runs `mimetic <args>` and returns what it printed.
+    static func run(_ args: [String]) -> String {
+        guard let bin = binary else { return "The watcher isn't inside this app. Rebuild it with mac/package.sh." }
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return error.localizedDescription }
+        p.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+}
+
+/// API keys live in the login Keychain, never in a file.
+enum Keys {
+    static let names = ["ANTHROPIC_API_KEY", "TYPESAFE_API_KEY"]
+    static let service = "Mimetic"
+
+    static func get(_ name: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: name, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func set(_ name: String, _ value: String) {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: name]
+        SecItemDelete(q as CFDictionary)
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return }
+        var add = q
+        add[kSecValueData as String] = Data(v.utf8)
+        SecItemAdd(add as CFDictionary, nil)
     }
 }
 
@@ -380,6 +476,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationDidFinishLaunching(_ n: Notification) {
         AppDelegate.shared = self
+        Task { @MainActor in
+            await Backend.ensure()
+            self.poll()
+            if !UserDefaults.standard.bool(forKey: "welcomed") {
+                UserDefaults.standard.set(true, forKey: "welcomed")
+                self.openDashboard(nil)
+                self.openSettings()
+            }
+        }
         let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
         _ = AXIsProcessTrustedWithOptions(opts)
         buildStatusItem()
@@ -392,6 +497,56 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() })
         timers.forEach { RunLoop.main.add($0, forMode: .common) }
         poll()
+    }
+
+    func applicationWillTerminate(_ n: Notification) { Backend.stop() }
+
+    // MARK: windows
+
+    var dashboard: NSWindow?
+    var webView: WKWebView?
+    var settings: NSWindow?
+
+    func openDashboard(_ thread: String?) {
+        let hash = thread.map { "#t=" + ($0.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? $0) } ?? ""
+        let url = URL(string: base + "/" + hash)!
+        if dashboard == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 800), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "Mimetic"
+            w.isReleasedWhenClosed = false
+            w.appearance = NSAppearance(named: .darkAqua)
+            let web = WKWebView(frame: w.contentView!.bounds)
+            web.autoresizingMask = [.width, .height]
+            w.contentView?.addSubview(web)
+            w.center()
+            w.setFrameAutosaveName("MimeticDashboard")
+            dashboard = w
+            webView = web
+            web.load(URLRequest(url: url))
+        } else if let web = webView {
+            if thread != nil, let cur = web.url, cur.path == "/" {
+                web.evaluateJavaScript("location.hash = '\(hash)'", completionHandler: nil)
+            } else if web.url == nil || thread != nil {
+                web.load(URLRequest(url: url))
+            } else {
+                web.reload()
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        dashboard?.makeKeyAndOrderFront(nil)
+    }
+
+    func openSettings() {
+        if settings == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = "Mimetic Settings"
+            w.isReleasedWhenClosed = false
+            w.contentViewController = NSHostingController(rootView: SettingsView())
+            w.center()
+            settings = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
     }
 
     // MARK: menu bar
@@ -415,17 +570,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let s = state { i.state = s ? .on : .off }
             m.addItem(i)
         }
-        let head = NSMenuItem(title: daemonUp ? "Mimetic is watching \(threads.count) threads" : "Mimetic isn't running. Run `mimetic app`.", action: nil, keyEquivalent: "")
+        let head = NSMenuItem(title: daemonUp ? "Watching \(threads.count) threads" : "Starting the watcher…", action: nil, keyEquivalent: "")
         head.isEnabled = false
         m.addItem(head)
         m.addItem(.separator())
         item("Drops on", state: on) { [weak self] in self?.setOn(!(self?.on ?? true)) }
         item("Show every drop's name", "m", mods: [.command, .option], state: peeking) { [weak self] in self?.togglePeek() }
         m.addItem(.separator())
-        item("Open Mimetic") { NSWorkspace.shared.open(URL(string: base)!) }
+        item("Open Dashboard", "d", mods: [.command]) { [weak self] in self?.openDashboard(nil) }
         item("Detach all drops") { [weak self] in self?.detachAll() }
         m.addItem(.separator())
-        item("Quit Mimetic Drops", "q", mods: [.command]) { NSApp.terminate(nil) }
+        item("Settings…", ",", mods: [.command]) { [weak self] in self?.openSettings() }
+        item("Quit Mimetic", "q", mods: [.command]) { NSApp.terminate(nil) }
         status.menu = m
     }
 
@@ -492,7 +648,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func describe(_ d: Drop) -> (String, String) {
         guard let a = d.attachment else { return ("Matching…", "") }
-        guard let t = threads[a.threadId] else { return (a.title, daemonUp ? "Not active in the last 30 days" : "Mimetic isn't running") }
+        guard let t = threads[a.threadId] else { return (a.title, daemonUp ? "Not active in the last 30 days" : "The watcher is starting") }
         let todos = t.todos.isEmpty ? "" : " · \(t.done) of \(t.todos.count) to-dos done"
         return (t.title, Tone.of(t.state).label + todos)
     }
@@ -530,7 +686,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let cands = await Daemon.match(title: title, texts: texts)
             d.view.thinking = false
             guard let cands, !cands.isEmpty else {
-                self.pick(d, w, p, [], note: cands == nil ? "Mimetic isn't running. Run `mimetic app` first." : "No threads in the last 7 days.")
+                self.pick(d, w, p, [], note: cands == nil ? "The watcher isn't answering yet. Try again in a moment." : "No threads in the last 7 days.")
                 return
             }
             let top = cands[0]
@@ -613,7 +769,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.behavior = .transient
         pop.contentViewController = NSHostingController(rootView: Card(
             thread: threads[a.threadId], fallback: a.title, up: daemonUp,
-            open: { NSWorkspace.shared.open(URL(string: "\(base)/#t=\(a.threadId.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? a.threadId)")!) },
+            open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
             detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } }
         ))
         popover = pop
@@ -781,7 +937,7 @@ struct Card: View {
                     Text("Only drafted. Phase 1 never sends.").font(.caption2).foregroundColor(.secondary)
                 }
             } else {
-                Text(up ? "This thread hasn't been active in the last 30 days." : "Mimetic isn't running. Run `mimetic app` in Terminal.")
+                Text(up ? "This thread hasn't been active in the last 30 days." : "The watcher is starting. Try again in a moment.")
                     .font(.callout).foregroundColor(.secondary)
             }
             HStack {
@@ -792,6 +948,71 @@ struct Card: View {
         }
         .padding(14)
         .frame(width: 340)
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsView: View {
+    @State private var anthropic = Keys.get("ANTHROPIC_API_KEY") ?? ""
+    @State private var typesafe = Keys.get("TYPESAFE_API_KEY") ?? ""
+    @State private var atLogin = SMAppService.mainApp.status == .enabled
+    @State private var note = ""
+    @State private var hooksNote = ""
+
+    var inApplications: Bool {
+        let p = Bundle.main.bundlePath
+        return !p.contains("/AppTranslocation/") && !p.contains("/Volumes/") && (p.hasPrefix("/Applications/") || p.contains("/Applications/"))
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Mimetic watches your Claude Code, T3 Code and Codex threads on this Mac. It only reads: it never types into a chat.")
+                    .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Section(header: Text("Connect your coding apps")) {
+                Text("Adds Mimetic's hook to Claude Code and Codex so it hears when an agent stops. Your other hooks are kept and a backup is saved next to each file.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Connect Claude Code and Codex") {
+                        hooksNote = inApplications
+                            ? Backend.run(["hooks", "--apply"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            : "Move Mimetic to your Applications folder first, then try again, so the hooks point at a place that stays put."
+                    }
+                    Spacer()
+                }
+                if !hooksNote.isEmpty { Text(hooksNote).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            }
+            Section(header: Text("Keys (optional, saved in your Keychain)")) {
+                SecureField("Anthropic API key: better to-dos", text: $anthropic)
+                SecureField("TypeSafe API key: Jev judges every event", text: $typesafe)
+                HStack {
+                    Button("Save and restart the watcher") {
+                        Keys.set("ANTHROPIC_API_KEY", anthropic)
+                        Keys.set("TYPESAFE_API_KEY", typesafe)
+                        if Backend.owned || Backend.binary != nil {
+                            Backend.restart()
+                            note = "Saved. The watcher restarted with your keys."
+                        } else {
+                            note = "Saved. Restart Mimetic to use them."
+                        }
+                    }
+                    Spacer()
+                }
+                if !note.isEmpty { Text(note).font(.caption).foregroundColor(.secondary) }
+            }
+            Section {
+                Toggle("Open Mimetic when you log in", isOn: $atLogin)
+                    .onChange(of: atLogin) { v in
+                        do { if v { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch { atLogin = !v }
+                    }
+                Text("Log: ~/Library/Logs/mimetic.log").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+            }
+        }
+        .formStyle(.grouped)
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
     }
 }
 
