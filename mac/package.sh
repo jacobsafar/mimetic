@@ -25,6 +25,7 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
 sed -e "s/__VERSION__/$VERSION/" -e "s/__BUILD__/$BUILD/" mac/MimeticDrops/Info.plist > "$APP/Contents/Info.plist"
 swiftc -O -swift-version 5 -target arm64-apple-macos13.0 mac/MimeticDrops/main.swift -o "$APP/Contents/MacOS/MimeticApp"
 cp target/release/mimetic "$APP/Contents/MacOS/mimetic"
+strip -x "$APP/Contents/MacOS/mimetic" 2>/dev/null || true   # Apple strip; rustup's can fail without libLLVM
 
 echo "• icon"
 swift mac/make-icon.swift "$OUT/AppIcon.iconset"
