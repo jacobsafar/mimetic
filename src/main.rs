@@ -94,8 +94,11 @@ async fn daemon(watch: bool) -> Result<()> {
     }
     let app = Router::new()
         .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
+        .route("/metal.js", get(|| async { ([(axum::http::header::CONTENT_TYPE, "text/javascript; charset=utf-8")], include_str!("../ui/metal.js")) }))
+        .route("/drop.html", get(|| async { axum::response::Html(include_str!("../ui/drop.html")) }))
         .route("/api/state", get(api_state))
         .route("/api/match", post(api_match))
+        .route("/api/watched", post(api_watched))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -131,12 +134,26 @@ async fn threads(State(s): State<Shared>) -> Json<Value> {
 #[derive(serde::Deserialize)]
 struct StateQuery {
     days: Option<i64>,
+    all: Option<bool>,
 }
 
 async fn api_state(State(s): State<Shared>, axum::extract::Query(q): axum::extract::Query<StateQuery>) -> Json<Value> {
     let e = s.lock().await;
-    match mimetic::view::state(&e, q.days.unwrap_or(7)) {
+    match mimetic::view::state(&e, q.days.unwrap_or(7), q.all.unwrap_or(false)) {
         Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Watched {
+    ids: Vec<String>,
+}
+
+async fn api_watched(State(s): State<Shared>, Json(w): Json<Watched>) -> Json<Value> {
+    let e = s.lock().await;
+    match e.ledger.set_watched(&w.ids) {
+        Ok(()) => Json(json!({"watched": w.ids.len()})),
         Err(err) => Json(json!({"error": err.to_string()})),
     }
 }

@@ -69,6 +69,7 @@ impl Ledger {
              CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, prompt_id INTEGER,
                text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', evidence TEXT NOT NULL DEFAULT '[]');
              CREATE TABLE IF NOT EXISTS offsets(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, lines INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS watched(thread_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS verdicts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT NOT NULL,
                kind TEXT NOT NULL, detail TEXT NOT NULL);",
         )?;
@@ -193,6 +194,21 @@ impl Ledger {
                 Ok(Thread { id, title, origin, harness, cwd, transcript, state, last_event_at: last, todos, verdicts })
             })
             .collect()
+    }
+
+    /// The threads you attached a drop to. Only these show on the dashboard.
+    pub fn set_watched(&self, ids: &[String]) -> Result<()> {
+        self.db.execute("DELETE FROM watched", [])?;
+        for id in ids {
+            self.db.execute("INSERT OR IGNORE INTO watched(thread_id) VALUES(?1)", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn watched(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.db.prepare("SELECT thread_id FROM watched")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     /// Everything the user typed in a thread, oldest first.

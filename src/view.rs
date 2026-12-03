@@ -42,13 +42,18 @@ pub struct ThreadView {
     pub seen: Vec<Seen>,
 }
 
-/// Threads quiet for longer than `days` are left out.
-pub fn state(e: &Engine, days: i64) -> anyhow::Result<State> {
+/// Threads quiet for longer than `days` are left out. With `all` false, only the threads you
+/// attached a drop to are listed (you choose what Mimetic watches); matching uses every thread.
+pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     let now = Utc::now();
+    let watched = e.ledger.watched()?;
     let mut threads = Vec::new();
     for t in e.ledger.threads()? {
+        if !all && !watched.contains(&t.id) {
+            continue;
+        }
         let last = t.last_event_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
-        if last.is_some_and(|l| (now - l).num_days() > days) {
+        if all && last.is_some_and(|l| (now - l).num_days() > days) {
             continue;
         }
         let seen: Vec<Seen> = e.seen.get(&t.id).map(|q| q.iter().rev().take(150).cloned().collect()).unwrap_or_default();
@@ -146,7 +151,7 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
     let screen = format!("{} {}", req.window_title, req.texts.join(" "));
     let sw: std::collections::HashSet<String> = crate::triage::words(&screen).into_iter().collect();
     let wt = req.window_title.to_lowercase();
-    let st = state(e, 7)?;
+    let st = state(e, 7, true)?;
     let mut out = Vec::new();
     for t in st.threads {
         let prompts = e.ledger.prompts(&t.id)?;

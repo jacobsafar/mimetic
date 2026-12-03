@@ -35,10 +35,20 @@ enum Daemon {
     }()
 
     static func state() async -> [String: ThreadInfo]? {
-        guard let u = URL(string: "\(base)/api/state?days=30"),
+        guard let u = URL(string: "\(base)/api/state?days=30&all=true"),
               let (d, _) = try? await session.data(from: u),
               let r = try? JSONDecoder().decode(StateResp.self, from: d) else { return nil }
         return Dictionary(r.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// Tell the watcher which threads have a drop on them; only those show on the dashboard.
+    static func setWatched(_ ids: [String]) async {
+        guard let u = URL(string: "\(base)/api/watched") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
+        _ = try? await session.data(for: req)
     }
 
     static func match(title: String, texts: [String]) async -> [Candidate]? {
@@ -204,8 +214,12 @@ func toCocoa(_ p: CGPoint) -> NSPoint { NSPoint(x: p.x, y: primaryHeight - p.y) 
 // MARK: - Drop view
 
 final class DropView: NSView {
-    var tone: Tone = .silver { didSet { needsDisplay = true } }
-    var phase: CGFloat = 0 { didSet { if tone.lively || thinking { needsDisplay = true } } }
+    var tone: Tone = .silver { didSet { needsDisplay = true; if tone != oldValue { onTone?(tone) } } }
+    var onTone: ((Tone) -> Void)?
+    var phase: CGFloat = 0 { didSet { if thinking { needsDisplay = true } } }
+    /// true once the metal shader (same as the dashboard's) is showing underneath; then this view
+    /// only handles the mouse and draws nothing but the matching ring.
+    var metalReady = false { didSet { needsDisplay = true } }
     var thinking = false
     var onClick: (() -> Void)?
     var onDragEnd: (() -> Void)?
@@ -249,10 +263,14 @@ final class DropView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        var r = bounds.insetBy(dx: 4, dy: 4)
-        if tone.lively || thinking {
-            let s = r.width * 0.05 * sin(phase)
-            r = r.insetBy(dx: -s / 2, dy: -s / 2)
+        let r = bounds.insetBy(dx: 4, dy: 4)
+        if metalReady {
+            if thinking {
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35 + 0.25 * sin(phase * 2)).cgColor)
+                ctx.setLineWidth(1)
+                ctx.strokeEllipse(in: r.insetBy(dx: -2, dy: -2))
+            }
+            return
         }
         let stops = tone.stops
         // soft contact shadow
@@ -267,8 +285,8 @@ final class DropView: NSView {
         ctx.clip()
         let space = CGColorSpace(name: CGColorSpace.sRGB)!
         if let g = CGGradient(colorsSpace: space, colors: stops.map(\.cgColor) as CFArray, locations: [0, 0.08, 0.24, 0.64, 1]) {
-            let hx = r.minX + r.width * (0.34 + 0.035 * sin(phase * 0.7))
-            let hy = r.minY + r.height * (0.72 + 0.035 * cos(phase * 0.9))
+            let hx = r.minX + r.width * 0.34
+            let hy = r.minY + r.height * 0.72
             ctx.drawRadialGradient(g, startCenter: CGPoint(x: hx, y: hy), startRadius: 0,
                                    endCenter: CGPoint(x: r.midX, y: r.midY), endRadius: r.width * 0.62,
                                    options: [.drawsAfterEndLocation])
@@ -442,9 +460,30 @@ final class Drop {
     var dispenser: Bool
     var hovering = false
 
+    let metal: WKWebView
+
     init(dispenser: Bool) {
         self.dispenser = dispenser
-        panel.contentView = view
+        let frame = NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size)
+        metal = WKWebView(frame: frame)
+        metal.setValue(false, forKey: "drawsBackground")
+        let box = NSView(frame: frame)
+        box.addSubview(metal)
+        box.addSubview(view)
+        panel.contentView = box
+        metal.load(URLRequest(url: URL(string: "\(base)/drop.html#silver")!))
+        view.onTone = { [weak self] t in self?.showTone(t) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.showTone(self?.view.tone ?? .silver) }
+    }
+
+    /// The metal page draws the drop; if the watcher isn't up yet the plain drawing stays.
+    func showTone(_ t: Tone) {
+        let name = t == .dull ? "gunmetal" : t.rawValue
+        metal.evaluateJavaScript("location.hash='\(name)'; document.querySelector('.orb.gl') ? 1 : 0") { [weak self] r, _ in
+            let ok = (r as? Int) == 1
+            self?.view.metalReady = ok
+            if !ok { self?.metal.load(URLRequest(url: URL(string: "\(base)/drop.html#\(name)")!)) }
+        }
     }
 }
 
@@ -846,6 +885,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let wasUp = daemonUp
             daemonUp = s != nil
             if let s { threads = s }
+            if s != nil { await Daemon.setWatched(drops.compactMap(\.attachment).map(\.threadId)) }
+            for d in drops where !d.view.metalReady { d.showTone(d.view.tone) }
             for d in drops where !d.dispenser {
                 if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
             }
@@ -878,6 +919,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func save() {
         let list = drops.compactMap(\.attachment)
+        let ids = list.map(\.threadId)
+        Task { await Daemon.setWatched(ids) }
         if let data = try? JSONEncoder().encode(list) { try? data.write(to: savePath) }
     }
 
