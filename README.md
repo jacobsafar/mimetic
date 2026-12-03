@@ -27,6 +27,21 @@ On your own threads:
 ./target/release/mimetic app              # opens the app window, starting the daemon if needed
 ```
 
+### Drops on your chats (macOS)
+
+```sh
+./target/release/mimetic app      # the daemon has to be running
+mac/build.sh                      # builds and opens "Mimetic Drops.app" (needs Xcode command line tools)
+```
+
+A drop icon appears in the menu bar and a small tray in the bottom-right corner. Drag the drop
+out of the tray onto any chat (a T3 Code thread, Claude Code in a terminal, Codex). Mimetic reads
+the chat's text through Accessibility to work out which thread it is; if it can't tell, it asks
+with a short list. The drop then stays pinned to that spot on that window, colored by the
+thread's state, and hides when another window covers it. Hover for its name, click for its
+to-dos and draft, right-click to change or detach it, and press ⌥⌘M to show every drop's name.
+Drops are saved in `~/Library/Application Support/mimetic/drops.json`.
+
 ### The app
 
 `mimetic app` opens a window on `http://127.0.0.1:7457`. Threads sit in folders by state

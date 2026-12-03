@@ -95,6 +95,7 @@ async fn daemon(watch: bool) -> Result<()> {
     let app = Router::new()
         .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
         .route("/api/state", get(api_state))
+        .route("/api/match", post(api_match))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -136,6 +137,14 @@ async fn api_state(State(s): State<Shared>, axum::extract::Query(q): axum::extra
     let e = s.lock().await;
     match mimetic::view::state(&e, q.days.unwrap_or(7)) {
         Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+async fn api_match(State(s): State<Shared>, Json(req): Json<mimetic::view::MatchRequest>) -> Json<Value> {
+    let e = s.lock().await;
+    match mimetic::view::match_chat(&e, &req) {
+        Ok(c) => Json(json!({"candidates": c})),
         Err(err) => Json(json!({"error": err.to_string()})),
     }
 }

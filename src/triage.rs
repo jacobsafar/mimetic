@@ -136,7 +136,7 @@ const STOP: &[&str] = &[
     "add", "added", "adding", "all", "are", "can", "you", "use", "using", "now", "also", "them", "they", "just", "file", "files",
 ];
 
-fn words(s: &str) -> Vec<String> {
+pub fn words(s: &str) -> Vec<String> {
     s.to_lowercase()
         .split(|c: char| !c.is_alphanumeric())
         .filter(|w| w.len() >= 3 && !STOP.contains(w))

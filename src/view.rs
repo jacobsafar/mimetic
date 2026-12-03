@@ -121,3 +121,55 @@ fn ago(secs: i64) -> String {
 fn short(id: &str) -> String {
     id.chars().take(8).collect()
 }
+
+#[derive(serde::Deserialize)]
+pub struct MatchRequest {
+    /// Text read from the chat a drop landed on: the window title, then what's on screen.
+    pub texts: Vec<String>,
+    #[serde(default)]
+    pub window_title: String,
+}
+
+#[derive(Serialize)]
+pub struct Candidate {
+    pub id: String,
+    pub title: String,
+    pub app: String,
+    pub state: &'static str,
+    pub score: f64,
+}
+
+/// Which thread is this chat? Scores each recent thread by how many of its own words (title and
+/// your messages) appear in the text on screen. The overlay attaches on a clear winner and
+/// otherwise shows these as a pick list.
+pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidate>> {
+    let screen = format!("{} {}", req.window_title, req.texts.join(" "));
+    let sw: std::collections::HashSet<String> = crate::triage::words(&screen).into_iter().collect();
+    let wt = req.window_title.to_lowercase();
+    let st = state(e, 7)?;
+    let mut out = Vec::new();
+    for t in st.threads {
+        let prompts = e.ledger.prompts(&t.id)?;
+        let corpus = format!("{} {}", t.title, prompts.join(" "));
+        let mut tw: Vec<String> = crate::triage::words(&corpus);
+        tw.sort();
+        tw.dedup();
+        tw.truncate(400);
+        let score = if tw.is_empty() {
+            0.0
+        } else {
+            let hits = tw.iter().filter(|w| sw.contains(*w)).count() as f64;
+            let mut s = hits / (tw.len() as f64).clamp(12.0, 60.0);
+            let title = t.title.trim_end_matches('…').to_lowercase();
+            if title.len() >= 6 && (wt.contains(&title) || screen.to_lowercase().contains(&title)) {
+                s += 0.5;
+            }
+            s.min(1.5)
+        };
+        out.push(Candidate { id: t.id, title: t.title, app: t.app, state: t.state, score });
+    }
+    // best match first; ties (and no match at all) fall back to most recent, the ledger's order
+    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    out.truncate(8);
+    Ok(out)
+}

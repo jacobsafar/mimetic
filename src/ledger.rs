@@ -195,6 +195,13 @@ impl Ledger {
             .collect()
     }
 
+    /// Everything the user typed in a thread, oldest first.
+    pub fn prompts(&self, thread: &str) -> Result<Vec<String>> {
+        let mut st = self.db.prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
+        let rows = st.query_map([thread], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn verdicts(&self, thread: &str) -> Result<Vec<Verdict>> {
         let mut st = self.db.prepare("SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id")?;
         let rows = st.query_map([thread], |r| Ok(Verdict { at: r.get(0)?, kind: r.get(1)?, detail: r.get(2)? }))?;
