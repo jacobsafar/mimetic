@@ -1,0 +1,194 @@
+//! Wires it together: transcript bytes in, ledger updates and verdicts out.
+//! Phase 1 is read-only. On Stop it records what it *would* say as you; it never posts.
+
+use crate::extract::Extractor;
+use crate::ledger::{Evidence, Ledger};
+use crate::model::{Event, EventKind, Harness, Pointer};
+use crate::transcript;
+use crate::triage::{Judge, Keep};
+use anyhow::Result;
+use serde_json::Value;
+use std::collections::{HashMap, VecDeque};
+use std::io::{Read, Seek, SeekFrom};
+use std::time::{Duration, Instant};
+
+pub struct Engine {
+    pub ledger: Ledger,
+    pub extractor: Extractor,
+    pub judge: Judge,
+    /// Short-lived memory: events that might matter in the next few minutes. Never persisted.
+    pub attention: VecDeque<(Instant, String, Pointer)>,
+    pub ttl: Duration,
+    last_call: HashMap<String, String>,
+    pub stats: Stats,
+}
+
+#[derive(Debug, Default, Clone, serde::Serialize)]
+pub struct Stats {
+    pub events: u64,
+    pub dropped: u64,
+    pub attended: u64,
+    pub kept: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Nudge {
+    pub thread: String,
+    pub remaining: Vec<String>,
+    pub draft: String,
+}
+
+impl Engine {
+    pub fn new(ledger: Ledger, extractor: Extractor, judge: Judge) -> Self {
+        Self { ledger, extractor, judge, attention: VecDeque::new(), ttl: Duration::from_secs(300), last_call: HashMap::new(), stats: Stats::default() }
+    }
+
+    /// Read whatever was appended to a transcript since last time and process it.
+    pub async fn ingest_file(&mut self, harness: Harness, path: &str) -> Result<usize> {
+        let (bytes, lines) = self.ledger.offset(path)?;
+        let mut f = std::fs::File::open(path)?;
+        let len = f.metadata()?.len();
+        let (bytes, lines) = if len < bytes { (0, 0) } else { (bytes, lines) }; // file was rewritten
+        f.seek(SeekFrom::Start(bytes))?;
+        let mut buf = Vec::new();
+        f.read_to_end(&mut buf)?;
+        // only whole lines; a half-written line waits for the next pass
+        let Some(end) = buf.iter().rposition(|&b| b == b'\n') else { return Ok(0) };
+        let chunk = String::from_utf8_lossy(&buf[..=end]).to_string();
+        let n_lines = chunk.lines().count() as u64;
+        let events = transcript::parse(harness, path, &chunk, lines + 1);
+        let n = events.len();
+        for ev in &events {
+            self.process(ev, Some(path)).await?;
+        }
+        self.ledger.set_offset(path, bytes + end as u64 + 1, lines + n_lines)?;
+        Ok(n)
+    }
+
+    pub async fn process(&mut self, ev: &Event, transcript: Option<&str>) -> Result<()> {
+        self.stats.events += 1;
+        let tid = ev.session_id.clone();
+        self.ledger.upsert_thread(&tid, ev.harness.as_str(), ev.cwd.as_deref(), transcript, ev.timestamp.as_deref())?;
+        self.expire();
+        match &ev.kind {
+            EventKind::UserPrompt { text } => {
+                if let Some(pid) = self.ledger.add_prompt(&tid, text, &ev.at)? {
+                    let existing: Vec<String> = self.ledger.todos(&tid)?.into_iter().map(|t| t.text).collect();
+                    for t in self.extractor.todos(text, &existing).await? {
+                        self.ledger.add_todo(&tid, Some(pid), &t)?;
+                    }
+                    self.ledger.set_state(&tid, "working")?;
+                }
+                self.stats.kept += 1;
+            }
+            EventKind::ToolCall { name, input } => {
+                self.last_call.insert(tid.clone(), format!("{name} {}", crate::model::clip(input, 300)));
+                self.stats.dropped += 1;
+            }
+            EventKind::Stop { .. } => {}
+            _ => {
+                let ctx = match ev.kind {
+                    EventKind::ToolResult { .. } => self.last_call.get(&tid).cloned().unwrap_or_default(),
+                    _ => String::new(),
+                };
+                let todos = self.ledger.todos(&tid)?;
+                let j = self.judge.judge(ev, &ctx, &todos).await;
+                match j.keep {
+                    Keep::Drop => self.stats.dropped += 1,
+                    Keep::Attend => {
+                        self.stats.attended += 1;
+                        self.attention.push_back((Instant::now(), crate::model::clip(&ev.text(), 200), ev.at.clone()));
+                    }
+                    Keep::Evidence => self.stats.kept += 1,
+                }
+                if let (Some(id), true) = (j.todo, j.proof >= 0.5) {
+                    let is_result = matches!(ev.kind, EventKind::ToolResult { is_error: false, .. });
+                    let note = crate::model::clip(format!("{} {}", ctx, ev.text()).trim(), 160);
+                    let cur = todos.iter().find(|t| t.id == id).map(|t| t.status.clone()).unwrap_or_default();
+                    if is_result && j.proof >= 0.8 {
+                        self.ledger.mark(id, "done", Some(Evidence { note, at: ev.at.clone() }))?;
+                    } else if cur == "open" {
+                        // the agent says so; Mimetic waits for proof before checking it off
+                        self.ledger.mark(id, "claimed", Some(Evidence { note: format!("claimed: {note}"), at: ev.at.clone() }))?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The agent tried to stop. Decide whether the user would push back, and draft what they'd say.
+    pub fn on_stop(&mut self, thread: &str) -> Result<Option<Nudge>> {
+        let todos = self.ledger.todos(thread)?;
+        if todos.is_empty() {
+            return Ok(None);
+        }
+        let remaining: Vec<String> = todos.iter().filter(|t| t.status != "done" && t.status != "dropped").map(|t| t.text.clone()).collect();
+        if remaining.is_empty() {
+            self.ledger.set_state(thread, "done")?;
+            self.ledger.verdict(thread, "all_done", "Every to-do has proof.")?;
+            return Ok(None);
+        }
+        let list = remaining.iter().map(|t| lower_first(t)).collect::<Vec<_>>();
+        let draft = match list.len() {
+            1 => format!("nice. one thing from my first message isn't done yet: {}. can you finish it?", list[0]),
+            n => format!("nice. {} things from my first message aren't done yet: {}. can you finish those?", count_word(n), join_and(&list)),
+        };
+        self.ledger.set_state(thread, "would_nudge")?;
+        self.ledger.verdict(thread, "would_nudge", &draft)?;
+        Ok(Some(Nudge { thread: thread.to_string(), remaining, draft }))
+    }
+
+    /// Handle a raw hook payload from Claude Code or Codex.
+    pub async fn on_hook(&mut self, harness: Harness, payload: &Value) -> Result<Option<Nudge>> {
+        let sid = payload.get("session_id").and_then(Value::as_str).unwrap_or("").to_string();
+        let event = payload.get("hook_event_name").and_then(Value::as_str).unwrap_or("");
+        let cwd = payload.get("cwd").and_then(Value::as_str);
+        let tp = payload.get("transcript_path").and_then(Value::as_str).filter(|p| !p.is_empty());
+        let now = chrono::Utc::now().to_rfc3339();
+        if !sid.is_empty() {
+            self.ledger.upsert_thread(&sid, harness.as_str(), cwd, tp, Some(&now))?;
+        }
+        if let Some(p) = tp
+            && std::path::Path::new(p).exists() {
+                self.ingest_file(harness, p).await?;
+            }
+        if event == "Stop" && !sid.is_empty() {
+            return self.on_stop(&sid);
+        }
+        Ok(None)
+    }
+
+    fn expire(&mut self) {
+        while let Some((t, _, _)) = self.attention.front() {
+            if t.elapsed() > self.ttl {
+                self.attention.pop_front();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+fn lower_first(s: &str) -> String {
+    let mut c = s.chars();
+    match c.next() {
+        // keep acronyms like "PR" intact
+        Some(f) if c.clone().next().is_some_and(|n| n.is_lowercase()) => f.to_lowercase().collect::<String>() + c.as_str(),
+        Some(f) => f.to_string() + c.as_str(),
+        None => String::new(),
+    }
+}
+
+fn join_and(v: &[String]) -> String {
+    match v.len() {
+        0 => String::new(),
+        1 => v[0].clone(),
+        2 => format!("{}, and {}", v[0], v[1]),
+        _ => format!("{}, and {}", v[..v.len() - 1].join(", "), v[v.len() - 1]),
+    }
+}
+
+fn count_word(n: usize) -> String {
+    ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine"].get(n).map(|s| s.to_string()).unwrap_or(n.to_string())
+}
