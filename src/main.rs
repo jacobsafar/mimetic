@@ -51,6 +51,13 @@ enum Cmd {
         #[arg(long)]
         apply: bool,
     },
+    /// Open the Mimetic window, starting the daemon first if it isn't running.
+    App,
+    /// Delete the ledger so every thread is read again from scratch on the next start.
+    Reset {
+        #[arg(long)]
+        yes: bool,
+    },
 }
 
 #[tokio::main]
@@ -64,6 +71,8 @@ async fn main() -> Result<()> {
         Cmd::Status { json } => status(json),
         Cmd::Ingest { path, harness, dry, stop } => ingest(&path, harness, dry, stop).await,
         Cmd::Hooks { apply } => install(apply),
+        Cmd::App => app().await,
+        Cmd::Reset { yes } => reset(yes),
     }
 }
 
@@ -81,8 +90,11 @@ async fn daemon(watch: bool) -> Result<()> {
     let shared: Shared = Arc::new(Mutex::new(engine));
     if watch {
         spawn_watcher(shared.clone())?;
+        tokio::spawn(backfill(shared.clone()));
     }
     let app = Router::new()
+        .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
+        .route("/api/state", get(api_state))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -115,9 +127,138 @@ async fn threads(State(s): State<Shared>) -> Json<Value> {
     Json(json!({"threads": e.ledger.threads().unwrap_or_default(), "stats": e.stats, "attention": e.attention.len()}))
 }
 
-fn spawn_watcher(shared: Shared) -> Result<()> {
+#[derive(serde::Deserialize)]
+struct StateQuery {
+    days: Option<i64>,
+}
+
+async fn api_state(State(s): State<Shared>, axum::extract::Query(q): axum::extract::Query<StateQuery>) -> Json<Value> {
+    let e = s.lock().await;
+    match mimetic::view::state(&e, q.days.unwrap_or(7)) {
+        Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+fn roots() -> Vec<(std::path::PathBuf, Harness)> {
     let home = dirs::home_dir().unwrap_or_default();
-    let roots = [(home.join(".claude/projects"), Harness::Claude), (home.join(".codex/sessions"), Harness::Codex)];
+    vec![(home.join(".claude/projects"), Harness::Claude), (home.join(".codex/sessions"), Harness::Codex)]
+}
+
+/// On start, read transcripts touched in the last MIMETIC_BACKFILL_HOURS (default 48), oldest
+/// first, so the app shows your recent threads right away instead of only new activity.
+async fn backfill(shared: Shared) {
+    let hours: u64 = std::env::var("MIMETIC_BACKFILL_HOURS").ok().and_then(|h| h.parse().ok()).unwrap_or(48);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+    let mut files = Vec::new();
+    for (root, h) in roots() {
+        walk(&root, &mut |p| {
+            if p.extension().is_some_and(|x| x == "jsonl")
+                && let Ok(m) = p.metadata().and_then(|m| m.modified())
+                && m >= cutoff {
+                    files.push((m, h, p.to_string_lossy().to_string()));
+                }
+        });
+    }
+    files.sort_by_key(|f| f.0);
+    eprintln!("mimetic: reading {} transcripts from the last {hours} h", files.len());
+    for (_, h, p) in files {
+        let mut e = shared.lock().await;
+        if let Err(err) = e.ingest_file(h, &p).await {
+            eprintln!("mimetic: {p}: {err:#}");
+        }
+    }
+    eprintln!("mimetic: caught up");
+}
+
+fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk(&p, f);
+        } else {
+            f(&p);
+        }
+    }
+}
+
+async fn healthy(c: &reqwest::Client, base: &str) -> bool {
+    c.get(format!("{base}/health")).send().await.map(|r| r.status().is_success()).unwrap_or(false)
+}
+
+async fn app() -> Result<()> {
+    let base = format!("http://127.0.0.1:{}", mimetic::port());
+    let c = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_secs(2)).build()?;
+    if !healthy(&c, &base).await {
+        let log = dirs::home_dir()
+            .map(|h| if cfg!(target_os = "macos") { h.join("Library/Logs/mimetic.log") } else { h.join(".mimetic.log") })
+            .unwrap_or_else(|| std::env::temp_dir().join("mimetic.log"));
+        if let Some(d) = log.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let out = std::fs::OpenOptions::new().create(true).append(true).open(&log)?;
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?;
+        eprintln!("mimetic: started the daemon (log: {})", log.display());
+        let mut up = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if healthy(&c, &base).await {
+                up = true;
+                break;
+            }
+        }
+        if !up {
+            bail!("the daemon didn't start; see {}", log.display());
+        }
+    }
+    open_window(&base);
+    println!("Mimetic is at {base}");
+    Ok(())
+}
+
+/// A chromeless window when Chrome, Edge, Brave or Arc is installed, else the default browser.
+fn open_window(url: &str) {
+    let app_arg = format!("--app={url}");
+    if cfg!(target_os = "macos") {
+        for b in ["Google Chrome", "Microsoft Edge", "Brave Browser", "Chromium"] {
+            let ok = std::process::Command::new("open")
+                .args(["-na", b, "--args", &app_arg, "--window-size=1180,820"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("open").arg(url).status();
+    } else {
+        let _ = std::process::Command::new("xdg-open").arg(url).status();
+    }
+}
+
+fn reset(yes: bool) -> Result<()> {
+    let path = mimetic::db_path();
+    if !yes {
+        println!("This deletes {} (to-dos, proof, verdicts). Run again with --yes to do it. Stop the daemon first.", path.display());
+        return Ok(());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if p.exists() {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    println!("Deleted {}. The next daemon start reads your recent threads again.", path.display());
+    Ok(())
+}
+
+fn spawn_watcher(shared: Shared) -> Result<()> {
+    let roots = roots();
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Harness, String)>();
     let mut watchers = Vec::new();
     for (root, harness) in roots {

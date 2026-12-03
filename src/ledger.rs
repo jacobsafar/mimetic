@@ -30,6 +30,9 @@ pub struct Evidence {
 #[derive(Debug, Clone, Serialize)]
 pub struct Thread {
     pub id: String,
+    pub title: Option<String>,
+    /// "you" when you started it, "agent" when another agent handed it the work
+    pub origin: String,
     pub harness: String,
     pub cwd: Option<String>,
     pub transcript: Option<String>,
@@ -69,7 +72,23 @@ impl Ledger {
              CREATE TABLE IF NOT EXISTS verdicts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT NOT NULL,
                kind TEXT NOT NULL, detail TEXT NOT NULL);",
         )?;
+        // added after the first spike; ignore "duplicate column" on databases that have them
+        for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
+            let _ = db.execute(&format!("ALTER TABLE threads ADD COLUMN {col}"), []);
+        }
         Ok(Self { db })
+    }
+
+    /// Name the thread after the first message in it, once. `origin` is "you" or "agent".
+    pub fn set_title(&self, id: &str, title: &str, origin: &str) -> Result<()> {
+        if title.trim().is_empty() {
+            return Ok(());
+        }
+        self.db.execute(
+            "UPDATE threads SET title=?2, origin=?3 WHERE id=?1 AND title IS NULL",
+            params![id, title, origin],
+        )?;
+        Ok(())
     }
 
     pub fn upsert_thread(&self, id: &str, harness: &str, cwd: Option<&str>, transcript: Option<&str>, ts: Option<&str>) -> Result<()> {
@@ -161,16 +180,17 @@ impl Ledger {
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
         let mut st = self.db.prepare(
-            "SELECT id, harness, cwd, transcript, state, last_event_at FROM threads ORDER BY last_event_at DESC",
+            "SELECT id, harness, cwd, transcript, state, last_event_at, title, origin FROM threads ORDER BY last_event_at DESC",
         )?;
-        let base: Vec<(String, String, Option<String>, Option<String>, String, Option<String>)> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)))?
+        type Row = (String, String, Option<String>, Option<String>, String, Option<String>, Option<String>, String);
+        let base: Vec<Row> = st
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
             .collect::<Result<_, _>>()?;
         base.into_iter()
-            .map(|(id, harness, cwd, transcript, state, last)| {
+            .map(|(id, harness, cwd, transcript, state, last, title, origin)| {
                 let todos = self.todos(&id)?;
                 let verdicts = self.verdicts(&id)?;
-                Ok(Thread { id, harness, cwd, transcript, state, last_event_at: last, todos, verdicts })
+                Ok(Thread { id, title, origin, harness, cwd, transcript, state, last_event_at: last, todos, verdicts })
             })
             .collect()
     }

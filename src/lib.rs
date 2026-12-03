@@ -6,6 +6,7 @@ pub mod ledger;
 pub mod model;
 pub mod transcript;
 pub mod triage;
+pub mod view;
 
 pub fn db_path() -> std::path::PathBuf {
     std::env::var_os("MIMETIC_DB")

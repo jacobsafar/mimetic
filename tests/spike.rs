@@ -26,7 +26,8 @@ async fn claude_thread_gets_todos_proof_and_a_nudge() {
     assert_ne!(pr.status, "done");
 
     let nudge = e.on_stop(&t.id).unwrap().expect("should want to nudge");
-    assert!(nudge.draft.contains("open a PR when green"), "{}", nudge.draft);
+    assert!(nudge.remaining.iter().any(|r| r == "Open a PR when green"), "{:?}", nudge.remaining);
+    assert!(nudge.draft.contains("more. can you finish those?"), "names at most three: {}", nudge.draft);
     assert!(nudge.draft.starts_with("nice."));
 }
 
@@ -79,4 +80,69 @@ async fn stop_hook_payload_triggers_a_verdict() {
     let t = &e.ledger.threads().unwrap()[0];
     assert_eq!(t.state, "would_nudge");
     assert_eq!(t.verdicts.last().unwrap().kind, "would_nudge");
+}
+
+#[tokio::test]
+async fn relayed_agent_briefs_are_not_your_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("sub.jsonl");
+    let brief = "[T3 Code: the agent in T3 thread Garden Grows sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
+    let line = serde_json::json!({"type":"user","sessionId":"sub-1","cwd":"/Users/you/.t3/scratch/x","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":brief}});
+    std::fs::write(&p, line.to_string() + "\n").unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy()).await.unwrap();
+    let t = &e.ledger.threads().unwrap()[0];
+    assert!(t.todos.is_empty(), "{:?}", t.todos);
+    assert_eq!(t.origin, "agent");
+    assert_eq!(t.title.as_deref(), Some("Draw the sprout tiles"));
+    assert_eq!(e.seen["sub-1"][0].verdict, "brief");
+}
+
+#[tokio::test]
+async fn edits_are_not_proof_of_unrelated_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.jsonl");
+    let lines = [
+        serde_json::json!({"type":"user","sessionId":"s2","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a settings screen. Fix the login crash."}}),
+        serde_json::json!({"type":"assistant","sessionId":"s2","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"sed -i s/foo/bar/ settings.ts"}}]}}),
+        serde_json::json!({"type":"user","sessionId":"s2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"settings screen 3 passed"}]}}),
+    ];
+    std::fs::write(&p, lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy()).await.unwrap();
+    let todos = e.ledger.todos("s2").unwrap();
+    assert_eq!(todos.len(), 2);
+    assert!(todos.iter().all(|t| t.status != "done"), "a sed edit is not a check: {todos:?}");
+}
+
+#[tokio::test]
+async fn codex_reads_message_items_and_legacy_rollouts() {
+    let dir = tempfile::tempdir().unwrap();
+    // current shape, with the user's words only as a response_item message (and duplicated)
+    let p = dir.path().join("rollout-2026-11-03T10-00-00-0199aaaa-bbbb-cccc-dddd-eeeeffff0000.jsonl");
+    let msg = serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"fix the flaky login test"}]});
+    let lines = [
+        serde_json::json!({"timestamp":"t","type":"response_item","payload":msg}),
+        serde_json::json!({"timestamp":"t","type":"event_msg","payload":{"type":"user_message","message":"fix the flaky login test"}}),
+        serde_json::json!({"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"Exit code: 1\nOutput:\nboom"}}),
+    ];
+    std::fs::write(&p, lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let mut e = engine();
+    let n = e.ingest_file(Harness::Codex, &p.to_string_lossy()).await.unwrap();
+    assert_eq!(n, 2, "one prompt (deduplicated) and one result");
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.id, "0199aaaa-bbbb-cccc-dddd-eeeeffff0000");
+    assert_eq!(t.todos.len(), 1);
+    assert_eq!(e.seen[&t.id][1].verdict, "failed");
+
+    // legacy: header line then bare items
+    let p = dir.path().join("rollout-old.jsonl");
+    let lines = [
+        serde_json::json!({"id":"legacy-1","timestamp":"t","instructions":""}),
+        serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"add dark mode"}]}),
+    ];
+    std::fs::write(&p, lines.iter().map(|l| l.to_string()).collect::<Vec<_>>().join("\n") + "\n").unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Codex, &p.to_string_lossy()).await.unwrap();
+    assert_eq!(e.ledger.todos("legacy-1").unwrap().len(), 1);
 }

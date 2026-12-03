@@ -21,6 +21,24 @@ pub struct Engine {
     pub ttl: Duration,
     last_call: HashMap<String, String>,
     pub stats: Stats,
+    /// What Mimetic saw lately in each thread and what it decided, for the app's
+    /// "What Jev saw" list. In memory only and capped: this is a window, not a record.
+    pub seen: HashMap<String, VecDeque<Seen>>,
+    /// Events seen per thread since the daemon started.
+    pub counts: HashMap<String, u64>,
+}
+
+pub const SEEN_CAP: usize = 200;
+
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct Seen {
+    pub at: Option<String>,
+    pub line: u64,
+    pub kind: &'static str,
+    pub text: String,
+    /// forgotten | held | kept | to-dos | proof | claimed | brief | failed
+    pub verdict: &'static str,
+    pub todo: Option<i64>,
 }
 
 #[derive(Debug, Default, Clone, serde::Serialize)]
@@ -40,7 +58,7 @@ pub struct Nudge {
 
 impl Engine {
     pub fn new(ledger: Ledger, extractor: Extractor, judge: Judge) -> Self {
-        Self { ledger, extractor, judge, attention: VecDeque::new(), ttl: Duration::from_secs(300), last_call: HashMap::new(), stats: Stats::default() }
+        Self { ledger, extractor, judge, attention: VecDeque::new(), ttl: Duration::from_secs(300), last_call: HashMap::new(), stats: Stats::default(), seen: HashMap::new(), counts: HashMap::new() }
     }
 
     /// Read whatever was appended to a transcript since last time and process it.
@@ -70,22 +88,34 @@ impl Engine {
         let tid = ev.session_id.clone();
         self.ledger.upsert_thread(&tid, ev.harness.as_str(), ev.cwd.as_deref(), transcript, ev.timestamp.as_deref())?;
         self.expire();
-        match &ev.kind {
+        let (verdict, todo): (&'static str, Option<i64>) = match &ev.kind {
             EventKind::UserPrompt { text } => {
+                self.ledger.set_title(&tid, &title_of(text), "you")?;
+                let mut added = 0;
                 if let Some(pid) = self.ledger.add_prompt(&tid, text, &ev.at)? {
                     let existing: Vec<String> = self.ledger.todos(&tid)?.into_iter().map(|t| t.text).collect();
-                    for t in self.extractor.todos(text, &existing).await? {
+                    let room = crate::extract::THREAD_CAP.saturating_sub(existing.len());
+                    for t in self.extractor.todos(text, &existing).await?.into_iter().take(room) {
                         self.ledger.add_todo(&tid, Some(pid), &t)?;
+                        added += 1;
                     }
                     self.ledger.set_state(&tid, "working")?;
                 }
                 self.stats.kept += 1;
+                (if added > 0 { "to-dos" } else { "kept" }, None)
+            }
+            EventKind::Relayed { text } => {
+                // another agent's brief: it names the thread but its lines are not your to-dos
+                self.ledger.set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
+                self.stats.dropped += 1;
+                ("brief", None)
             }
             EventKind::ToolCall { name, input } => {
                 self.last_call.insert(tid.clone(), format!("{name} {}", crate::model::clip(input, 300)));
                 self.stats.dropped += 1;
+                ("forgotten", None)
             }
-            EventKind::Stop { .. } => {}
+            EventKind::Stop { .. } => ("kept", None),
             _ => {
                 let ctx = match ev.kind {
                     EventKind::ToolResult { .. } => self.last_call.get(&tid).cloned().unwrap_or_default(),
@@ -93,13 +123,23 @@ impl Engine {
                 };
                 let todos = self.ledger.todos(&tid)?;
                 let j = self.judge.judge(ev, &ctx, &todos).await;
-                match j.keep {
-                    Keep::Drop => self.stats.dropped += 1,
+                let mut verdict = match j.keep {
+                    Keep::Drop => {
+                        self.stats.dropped += 1;
+                        "forgotten"
+                    }
                     Keep::Attend => {
                         self.stats.attended += 1;
                         self.attention.push_back((Instant::now(), crate::model::clip(&ev.text(), 200), ev.at.clone()));
+                        "held"
                     }
-                    Keep::Evidence => self.stats.kept += 1,
+                    Keep::Evidence => {
+                        self.stats.kept += 1;
+                        "kept"
+                    }
+                };
+                if matches!(ev.kind, EventKind::ToolResult { is_error: true, .. }) {
+                    verdict = "failed";
                 }
                 if let (Some(id), true) = (j.todo, j.proof >= 0.5) {
                     let is_result = matches!(ev.kind, EventKind::ToolResult { is_error: false, .. });
@@ -107,12 +147,28 @@ impl Engine {
                     let cur = todos.iter().find(|t| t.id == id).map(|t| t.status.clone()).unwrap_or_default();
                     if is_result && j.proof >= 0.8 {
                         self.ledger.mark(id, "done", Some(Evidence { note, at: ev.at.clone() }))?;
+                        verdict = "proof";
                     } else if cur == "open" {
                         // the agent says so; Mimetic waits for proof before checking it off
                         self.ledger.mark(id, "claimed", Some(Evidence { note: format!("claimed: {note}"), at: ev.at.clone() }))?;
+                        verdict = "claimed";
                     }
                 }
+                (verdict, j.todo)
             }
+        };
+        *self.counts.entry(tid.clone()).or_default() += 1;
+        let q = self.seen.entry(tid).or_default();
+        q.push_back(Seen {
+            at: ev.timestamp.clone(),
+            line: ev.at.line,
+            kind: crate::triage::kind_name(&ev.kind),
+            text: crate::model::clip(&ev.text().replace('\n', " "), 220),
+            verdict,
+            todo,
+        });
+        while q.len() > SEEN_CAP {
+            q.pop_front();
         }
         Ok(())
     }
@@ -129,11 +185,7 @@ impl Engine {
             self.ledger.verdict(thread, "all_done", "Every to-do has proof.")?;
             return Ok(None);
         }
-        let list = remaining.iter().map(|t| lower_first(t)).collect::<Vec<_>>();
-        let draft = match list.len() {
-            1 => format!("nice. one thing from my first message isn't done yet: {}. can you finish it?", list[0]),
-            n => format!("nice. {} things from my first message aren't done yet: {}. can you finish those?", count_word(n), join_and(&list)),
-        };
+        let draft = draft_for(&remaining);
         self.ledger.set_state(thread, "would_nudge")?;
         self.ledger.verdict(thread, "would_nudge", &draft)?;
         Ok(Some(Nudge { thread: thread.to_string(), remaining, draft }))
@@ -168,6 +220,42 @@ impl Engine {
             }
         }
     }
+}
+
+/// What Mimetic would say as you about the open to-dos. Names at most three, so it reads like a
+/// person and not a checklist dump.
+pub fn draft_for(remaining: &[String]) -> String {
+    let list = remaining.iter().take(3).map(|t| lower_first(t)).collect::<Vec<_>>();
+    let more = remaining.len().saturating_sub(3);
+    match (list.len(), more) {
+        (0, _) => String::new(),
+        (1, _) => format!("nice. one thing from my first message isn't done yet: {}. can you finish it?", list[0]),
+        (n, 0) => format!("nice. {} things from my first message aren't done yet: {}. can you finish those?", count_word(n), join_and(&list)),
+        (_, m) => format!(
+            "nice. {} things from my messages aren't done yet, starting with {}, and {} more. can you finish those?",
+            count_word(remaining.len()),
+            list.join(", "),
+            count_word(m)
+        ),
+    }
+}
+
+/// A thread's name: the first line of its first message, cut to a few words.
+pub fn title_of(text: &str) -> String {
+    let line = text.lines().map(str::trim).find(|l| !l.is_empty() && !l.starts_with('<')).unwrap_or("");
+    let line = line.split_inclusive(['.', '!', '?']).next().unwrap_or(line).trim_end_matches(['.', '!']);
+    let words: Vec<&str> = line.split_whitespace().collect();
+    if words.len() > 9 { words[..9].join(" ") + "…" } else { words.join(" ") }
+}
+
+/// "[T3 Code: the agent in T3 thread X sent this message, not the user.] Do the art" → "Do the art"
+fn strip_relay_tag(text: &str) -> &str {
+    let t = text.trim_start();
+    if t.starts_with('[')
+        && let Some(i) = t.find(']') {
+            return t[i + 1..].trim_start();
+        }
+    t
 }
 
 fn lower_first(s: &str) -> String {

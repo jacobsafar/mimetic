@@ -24,7 +24,20 @@ On your own threads:
 ./target/release/mimetic hooks --apply    # writes it (keeps a .json.bak). Codex asks you to trust it in /hooks.
 ./target/release/mimetic daemon           # listens on 127.0.0.1:7457 and tails ~/.claude/projects and ~/.codex/sessions
 ./target/release/mimetic status           # every thread, its to-dos and the proof for each
+./target/release/mimetic app              # opens the app window, starting the daemon if needed
 ```
+
+### The app
+
+`mimetic app` opens a window on `http://127.0.0.1:7457`. Threads sit in folders by state
+(failing, would speak up, working, paused, done), with a drop per thread sized by activity.
+Pick one to see the to-dos pulled from your words, the proof behind each checked item, what
+Mimetic would say as you if the agent stopped now, and the last 150 events with what was
+decided about each (forgotten, held, kept, proof). On start the daemon reads transcripts touched
+in the last 48 hours (`MIMETIC_BACKFILL_HOURS`). `mimetic reset --yes` clears the ledger.
+
+Messages that another agent typed into a thread (T3 Code hand-offs tagged "sent this message,
+not the user") name the thread but never become your to-dos.
 
 The hook command never blocks a thread. If the daemon isn't running, it does nothing.
 
@@ -32,7 +45,7 @@ The hook command never blocks a thread. If the daemon isn't running, it does not
 
 | Job | With a key | Without |
 |---|---|---|
-| To-dos from your prompt | Claude (`ANTHROPIC_API_KEY`, model `claude-opus-5-5`, override with `MIMETIC_MODEL`) | Plain-text splitter |
+| To-dos from your prompt | Claude (`ANTHROPIC_API_KEY`, model `claude-opus-5-5`, override with `MIMETIC_MODEL`) | Rules that keep only asks (sentences that start with a verb of work), at most 8 per message |
 | Triage of every event | Jev from TypeSafe AI (`TYPESAFE_API_KEY`) | Word-overlap stand-in |
 
 Everything runs without keys, so you can try it offline. The stand-ins are deliberately simple.

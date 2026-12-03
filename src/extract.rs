@@ -51,7 +51,10 @@ impl Extractor {
         match self {
             Extractor::Heuristic => Ok(heuristic(prompt, existing)),
             Extractor::Claude(c) => match c.todos(prompt, existing).await {
-                Ok(t) => Ok(t),
+                Ok(mut t) => {
+                    t.truncate(PROMPT_CAP);
+                    Ok(t)
+                }
                 Err(e) => {
                     eprintln!("mimetic: Claude extraction failed ({e}); using the heuristic");
                     Ok(heuristic(prompt, existing))
@@ -61,7 +64,7 @@ impl Extractor {
     }
 }
 
-const SYSTEM: &str = "You read a developer's message to an AI coding agent and list the concrete outcomes they asked for, as a checklist that can later be verified from the agent's work. Use the developer's own words where you can. One outcome per item, each a short imperative phrase. Include constraints they stated (for example \"keep coverage at or above 85%\") as their own items. Leave out greetings, context, and questions that ask for information rather than work. If the message adds nothing new beyond the existing checklist, return an empty list.";
+const SYSTEM: &str = "You read a developer's message to an AI coding agent and list the concrete outcomes they asked for, as a checklist that can later be verified from the agent's work. Use the developer's own words where you can. One outcome per item, each a short imperative phrase. Include constraints they stated (for example \"keep coverage at or above 85%\") as their own items. Leave out greetings, background, descriptions of what they're imagining, opinions, and questions that ask for information rather than work. Most messages have zero to five outcomes; never more than eight. If the message adds nothing new beyond the existing checklist, return an empty list.";
 
 impl Claude {
     async fn todos(&self, prompt: &str, existing: &[String]) -> Result<Vec<String>> {
@@ -126,42 +129,134 @@ impl Claude {
     }
 }
 
-/// Split a prompt into clauses: lines and bullets, sentences, "then", and comma lists.
+/// At most this many to-dos come from one message, and a thread stops taking new ones from the
+/// stand-in rules past `THREAD_CAP`. A long message is mostly context, not a checklist.
+pub const PROMPT_CAP: usize = 8;
+pub const THREAD_CAP: usize = 30;
+
+/// The stand-in for Claude: keep only the asks. A sentence or bullet is an ask when it starts
+/// with a verb of work ("add", "fix", "ditch", "don't") after any softeners ("can you", "also",
+/// "maybe", "just"). A comma list right after an ask ("Monthly and annual plans, tests, ...")
+/// is read as that ask's items. Descriptions, opinions and questions are left out.
 pub fn heuristic(prompt: &str, existing: &[String]) -> Vec<String> {
-    let mut parts: Vec<String> = Vec::new();
-    for line in prompt.lines() {
-        let line = line.trim().trim_start_matches(['-', '*', '•']).trim();
-        let line = line.trim_start_matches(|c: char| c.is_ascii_digit() || c == '.' || c == ')').trim();
+    let mut out: Vec<String> = Vec::new();
+    let mut after_ask = false;
+    let push = |item: String, out: &mut Vec<String>| {
+        let item = capitalize(clip_words(&item, 18).trim_end_matches(['.', '!', ';', ',']).trim());
+        if item.chars().count() < 4 {
+            return;
+        }
+        let dup = |e: &String| e.eq_ignore_ascii_case(&item);
+        if !out.iter().any(dup) && !existing.iter().any(dup) && out.len() < PROMPT_CAP {
+            out.push(item);
+        }
+    };
+    for raw in prompt.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with("```") || line.starts_with('>') || line.starts_with('#') {
+            after_ask = false;
+            continue;
+        }
+        let bullet = line.starts_with(['-', '*', '•']) || line.split_once(['.', ')']).is_some_and(|(n, _)| !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit()));
+        let line = line.trim_start_matches(['-', '*', '•']).trim();
+        let line = line.trim_start_matches(|c: char| c.is_ascii_digit()).trim_start_matches(['.', ')']).trim();
         for sentence in split_sentences(line) {
             for chunk in split_then(&sentence) {
-                let commas = chunk.matches(',').count();
-                if commas >= 2 {
-                    parts.extend(chunk.split(',').map(str::to_string));
-                } else {
-                    parts.push(chunk);
+                let chunk = chunk.trim();
+                if chunk.is_empty() {
+                    continue;
+                }
+                match ask(chunk) {
+                    Some(a) => {
+                        push(a, &mut out);
+                        after_ask = true;
+                    }
+                    None if after_ask && is_list(chunk) => {
+                        for item in chunk.split(',') {
+                            let item = item.trim().trim_start_matches("and ").trim();
+                            if let Some(a) = ask(item) {
+                                push(a, &mut out);
+                            } else if !item.ends_with('?') {
+                                push(item.to_string(), &mut out);
+                            }
+                        }
+                    }
+                    // a short bullet under a list of asks is an ask too ("- webhook handler")
+                    None if bullet && after_ask && chunk.split_whitespace().count() <= 8 && !chunk.ends_with('?') => {
+                        push(chunk.to_string(), &mut out)
+                    }
+                    None => after_ask = after_ask && bullet,
                 }
             }
         }
     }
-    let mut out: Vec<String> = Vec::new();
-    for p in parts {
-        let p = p.trim().trim_start_matches("and ").trim_end_matches(['.', '!', ';']).trim();
-        if p.split_whitespace().count() < 2 && !p.contains('/') {
-            // single words like "tests" still matter when they come from a list
-            if p.len() < 4 {
-                continue;
-            }
-        }
-        if p.ends_with('?') || is_chatter(p) {
-            continue;
-        }
-        let item = capitalize(p);
-        let dup = |e: &String| e.eq_ignore_ascii_case(&item);
-        if !out.iter().any(dup) && !existing.iter().any(dup) {
-            out.push(item);
+    out
+}
+
+const SOFTENERS: &[&str] = &[
+    "can you", "could you", "would you", "will you", "can we", "could we", "please", "pls", "plz", "also", "and", "then",
+    "now", "just", "maybe", "so", "ok", "okay", "i want you to", "i want to", "i want", "i'd like you to", "id like you to",
+    "i'd like", "i need you to", "we need to", "we should", "you should", "let's", "lets", "go ahead and", "make sure to",
+    "try to", "first", "finally", "next", "lastly", "after that",
+];
+
+const VERBS: &[&str] = &[
+    "add", "make", "build", "create", "fix", "implement", "update", "change", "remove", "delete", "rename", "move", "write",
+    "run", "test", "open", "ship", "deploy", "merge", "migrate", "refactor", "replace", "set", "use", "keep", "show", "put",
+    "include", "support", "handle", "wire", "connect", "integrate", "install", "upgrade", "bump", "clean", "check", "verify",
+    "ensure", "debug", "investigate", "review", "start", "finish", "publish", "push", "commit", "document", "design",
+    "convert", "split", "combine", "increase", "decrease", "reduce", "improve", "optimize", "polish", "redesign", "ditch",
+    "drop", "switch", "turn", "enable", "disable", "allow", "prevent", "block", "hide", "align", "center", "resize",
+    "animate", "generate", "draw", "port", "restore", "revert", "rewrite", "extract", "store", "save", "send", "post",
+    "fetch", "load", "cache", "sort", "filter", "group", "list", "track", "log", "measure", "benchmark", "profile",
+    "upload", "download", "import", "export", "sign", "rotate", "restart", "stop", "kill", "retry", "pin", "lock",
+    "unlock", "label", "tag", "mark", "flag", "close", "resolve", "reply", "draft", "plan", "spec", "outline", "rebase",
+    "squash", "cherry-pick", "configure", "setup", "seed", "mock", "stub", "lint", "format", "type", "translate",
+    "dont", "don't", "do", "never", "always", "avoid", "stay", "leave", "get", "give", "find", "look", "try", "go",
+];
+
+/// The ask in `s` with its softeners stripped, or None when `s` isn't an ask.
+fn ask(s: &str) -> Option<String> {
+    let mut rest = s.trim();
+    let lower_full = rest.to_lowercase();
+    // questions that ask for information, not work
+    if rest.ends_with('?') {
+        let polite = ["can you", "could you", "would you", "will you", "can we", "could we"].iter().any(|p| lower_full.starts_with(p));
+        if !polite {
+            return None;
         }
     }
-    out
+    loop {
+        let l = rest.to_lowercase();
+        let Some(p) = SOFTENERS.iter().filter(|p| l.starts_with(*p) && l[p.len()..].starts_with([' ', ','])).max_by_key(|p| p.len()) else {
+            break;
+        };
+        rest = rest[p.len()..].trim_start_matches([' ', ',']);
+    }
+    let first = rest.split_whitespace().next()?.to_lowercase();
+    let first = first.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'' && c != '-');
+    if !VERBS.contains(&first) {
+        return None;
+    }
+    // "explain/tell me why" style asks are for information
+    if ["tell", "explain", "describe"].contains(&first) {
+        return None;
+    }
+    let ask = rest.trim_end_matches('?').trim();
+    if ask.split_whitespace().count() < 2 {
+        return None;
+    }
+    Some(ask.to_string())
+}
+
+fn is_list(s: &str) -> bool {
+    let items: Vec<&str> = s.split(',').collect();
+    items.len() >= 3 && items.iter().all(|i| i.split_whitespace().count() <= 7)
+}
+
+fn clip_words(s: &str, n: usize) -> String {
+    let w: Vec<&str> = s.split_whitespace().collect();
+    if w.len() <= n { w.join(" ") } else { w[..n].join(" ") + "…" }
 }
 
 fn split_sentences(s: &str) -> Vec<String> {
@@ -186,18 +281,11 @@ fn split_then(s: &str) -> Vec<String> {
     for sep in [", then ", " and then ", " then "] {
         if let Some(i) = lower.find(sep) {
             let mut v = vec![s[..i].to_string()];
-            v.extend(split_then(&s[i + sep.len()..]));
+            v.extend(split_then(&s[i + sep.len()..]).into_iter().map(|x| format!("then {x}")));
             return v;
         }
     }
     vec![s.to_string()]
-}
-
-fn is_chatter(p: &str) -> bool {
-    let l = p.to_lowercase();
-    ["thanks", "thank you", "please", "hi", "hey", "ok", "okay", "nice", "great", "lgtm", "cool"]
-        .iter()
-        .any(|w| l == *w)
 }
 
 fn capitalize(s: &str) -> String {
@@ -241,5 +329,32 @@ mod tests {
     fn skips_existing() {
         let t = heuristic("delete the jest config", &["Delete the jest config".into()]);
         assert!(t.is_empty());
+    }
+
+    #[test]
+    fn descriptions_are_not_todos() {
+        let t = heuristic(
+            "think a match-three game but of plants, this is going to be an app for a friend. They love to match things. Yes match-three. Build the first level with 3 plant types and make the tiles swap smoothly.",
+            &[],
+        );
+        assert_eq!(t, vec!["Build the first level with 3 plant types and make the tiles swap smoothly"]);
+    }
+
+    #[test]
+    fn casual_asks_are_found() {
+        let t = heuristic("ditch the orbit idea. just make them rows", &[]);
+        assert_eq!(t, vec!["Ditch the orbit idea", "Make them rows"]);
+        let t = heuristic("dont color the names", &[]);
+        assert_eq!(t, vec!["Dont color the names"]);
+        let t = heuristic("can you build this app out so i can see exactly whats goin on", &[]);
+        assert_eq!(t, vec!["Build this app out so i can see exactly whats goin on"]);
+        assert!(heuristic("whats next", &[]).is_empty());
+        assert!(heuristic("is mimos the root or mimosis", &[]).is_empty());
+    }
+
+    #[test]
+    fn long_messages_are_capped() {
+        let msg = (0..40).map(|i| format!("Add feature number {i}.")).collect::<Vec<_>>().join(" ");
+        assert_eq!(heuristic(&msg, &[]).len(), PROMPT_CAP);
     }
 }

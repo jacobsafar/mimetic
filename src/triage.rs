@@ -61,7 +61,7 @@ impl Judge {
         }
         match self {
             Judge::Heuristic => heuristic(ev, ctx, &open),
-            Judge::Jev(j) => match j.judge(ev, ctx, &open).await {
+            Judge::Jev(j) => match j.judge(ev, ctx, &candidates(ev, ctx, &open, 6)).await {
                 Ok(v) => v,
                 Err(e) => {
                     eprintln!("mimetic: Jev call failed ({e}); using the stand-in");
@@ -117,9 +117,10 @@ impl Jev {
     }
 }
 
-fn kind_name(k: &EventKind) -> &'static str {
+pub fn kind_name(k: &EventKind) -> &'static str {
     match k {
         EventKind::UserPrompt { .. } => "user_prompt",
+        EventKind::Relayed { .. } => "relayed",
         EventKind::AssistantMessage { .. } => "assistant_message",
         EventKind::ToolCall { .. } => "tool_call",
         EventKind::ToolResult { .. } => "tool_result",
@@ -143,30 +144,60 @@ fn words(s: &str) -> Vec<String> {
         .collect()
 }
 
+/// How well a to-do matches some text: (matched words, fraction of the to-do's words matched).
+pub fn overlap(todo: &str, text_words: &[String]) -> (usize, f64) {
+    let tw = words(todo);
+    if tw.is_empty() {
+        return (0, 0.0);
+    }
+    let hits = tw.iter().filter(|w| text_words.contains(w)).count();
+    (hits, hits as f64 / tw.len() as f64)
+}
+
+/// The open to-dos an event could plausibly be about, best first. Jev gets only these, one
+/// short list per question, never every to-do in the thread.
+pub fn candidates<'a>(ev: &Event, ctx: &str, open: &[&'a Todo], n: usize) -> Vec<&'a Todo> {
+    let ew = words(&format!("{ctx} {}", ev.text()));
+    let mut scored: Vec<(f64, &Todo)> = open
+        .iter()
+        .map(|t| {
+            let (hits, frac) = overlap(&t.text, &ew);
+            (frac + hits as f64 * 0.01, *t)
+        })
+        .filter(|(s, _)| *s > 0.0)
+        .collect();
+    scored.sort_by(|a, b| b.0.total_cmp(&a.0));
+    scored.into_iter().take(n).map(|x| x.1).collect()
+}
+
+/// A command that checks work rather than changes it: tests, builds, linters, type checks, CI, PRs.
+fn is_check(ctx: &str) -> bool {
+    let l = ctx.to_lowercase();
+    ["test", "vitest", "jest", "pytest", "cargo check", "cargo build", "build", "lint", "tsc", "typecheck", "type-check", "xcodebuild", "gh pr", "gh api", "pulls", "ci ", "check"]
+        .iter()
+        .any(|k| l.contains(k))
+}
+
 fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
     let text = ev.text();
     let ew = words(&format!("{ctx} {text}"));
     let mut best: Option<(i64, f64)> = None;
     for t in open {
-        let tw = words(&t.text);
-        if tw.is_empty() {
-            continue;
-        }
-        let hits = tw.iter().filter(|w| ew.contains(w)).count();
+        let need = words(&t.text).len().min(2);
+        let (hits, frac) = overlap(&t.text, &ew);
         // fraction of the to-do's words seen, with more matched words breaking ties
-        let score = hits as f64 / tw.len() as f64 + hits as f64 * 0.01;
-        if (hits >= 2 || score >= 0.5) && hits > 0 && best.is_none_or(|(_, s)| score > s) {
+        let score = frac + hits as f64 * 0.01;
+        if hits >= need.max(1) && frac >= 0.5 && best.is_none_or(|(_, s)| score > s) {
             best = Some((t.id, score));
         }
     }
     let l = text.to_lowercase();
+    let passed = l.contains(" passed") || l.contains("0 failed") || l.contains("tests pass") || l.contains("build succeeded") || l.contains("finished `");
+    let pr = l.contains("/pull/") || l.contains("merged");
     let proof = match &ev.kind {
-        EventKind::ToolResult { is_error: false, .. }
-            if l.contains(" passed") || l.contains("0 failed") || l.contains("pull/") || l.contains("merged") || l.contains("tests pass") =>
-        {
-            0.9
-        }
-        EventKind::ToolResult { is_error: true, .. } => 0.0,
+        // proof is a check that passed (or a PR), tied to the command that produced it
+        EventKind::ToolResult { is_error: false, .. } if (passed && is_check(ctx)) || pr => 0.9,
+        EventKind::ToolResult { .. } => 0.0,
         EventKind::AssistantMessage { .. }
             if l.contains("done") || l.contains("added") || l.contains("opened pr") || l.contains("complete") || l.contains("finished") =>
         {

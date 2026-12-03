@@ -1,0 +1,123 @@
+//! What the app shows: every thread with a state you can read at a glance, its to-dos and
+//! proof, what Mimetic would say as you, and the recent events with what was decided about each.
+
+use crate::engine::{draft_for, Engine, Seen};
+use crate::ledger::{Thread, Todo, Verdict};
+use chrono::{DateTime, Utc};
+use serde::Serialize;
+
+#[derive(Serialize)]
+pub struct State {
+    pub mode: Mode,
+    pub stats: crate::engine::Stats,
+    pub held: usize,
+    pub threads: Vec<ThreadView>,
+}
+
+#[derive(Serialize)]
+pub struct Mode {
+    pub todos: &'static str,
+    pub triage: &'static str,
+    pub read_only: bool,
+}
+
+#[derive(Serialize)]
+pub struct ThreadView {
+    pub id: String,
+    pub title: String,
+    pub origin: String,
+    pub app: String,
+    pub project: String,
+    pub cwd: Option<String>,
+    pub transcript: Option<String>,
+    pub last_event_at: Option<String>,
+    /// needs_you | failing | speaking | working | paused | done
+    pub state: &'static str,
+    pub why: String,
+    pub events: u64,
+    pub todos: Vec<Todo>,
+    pub done: usize,
+    pub draft: Option<String>,
+    pub verdicts: Vec<Verdict>,
+    pub seen: Vec<Seen>,
+}
+
+/// Threads quiet for longer than `days` are left out.
+pub fn state(e: &Engine, days: i64) -> anyhow::Result<State> {
+    let now = Utc::now();
+    let mut threads = Vec::new();
+    for t in e.ledger.threads()? {
+        let last = t.last_event_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
+        if last.is_some_and(|l| (now - l).num_days() > days) {
+            continue;
+        }
+        let seen: Vec<Seen> = e.seen.get(&t.id).map(|q| q.iter().rev().take(150).cloned().collect()).unwrap_or_default();
+        threads.push(view(t, seen, &e.counts, last, now));
+    }
+    Ok(State {
+        mode: Mode { todos: e.extractor.name(), triage: e.judge.name(), read_only: true },
+        stats: e.stats.clone(),
+        held: e.attention.len(),
+        threads,
+    })
+}
+
+fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u64>, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> ThreadView {
+    let open: Vec<String> = t.todos.iter().filter(|x| x.status != "done" && x.status != "dropped").map(|x| x.text.clone()).collect();
+    let done = t.todos.iter().filter(|x| x.status == "done").count();
+    let idle = last.map(|l| (now - l).num_seconds()).unwrap_or(i64::MAX);
+    let last_failed = seen.iter().find(|s| s.kind == "tool_result").is_some_and(|s| s.verdict == "failed");
+    let (state, why) = if !t.todos.is_empty() && open.is_empty() || t.state == "done" {
+        ("done", "Every to-do has proof.".to_string())
+    } else if last_failed && idle > 60 {
+        ("failing", "The last command failed and nothing has run since.".to_string())
+    } else if t.state == "would_nudge" {
+        ("speaking", format!("The agent stopped with {} to-do{} open. Mimetic would speak up.", open.len(), if open.len() == 1 { "" } else { "s" }))
+    } else if idle <= 600 {
+        ("working", "Active in the last 10 minutes.".to_string())
+    } else {
+        ("paused", format!("Quiet for {}.", ago(idle)))
+    };
+    let cwd = t.cwd.clone().unwrap_or_default();
+    let app = if cwd.contains("/.t3/") {
+        "T3 Code"
+    } else if t.harness == "codex" {
+        "Codex"
+    } else {
+        "Claude Code"
+    };
+    let base = std::path::Path::new(&cwd).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let project = if cwd.contains("/.t3/scratch") { "T3 scratch".to_string() } else { base };
+    let title = t.title.clone().unwrap_or_else(|| if project.is_empty() { short(&t.id) } else { project.clone() });
+    ThreadView {
+        events: counts.get(&t.id).copied().unwrap_or(0),
+        draft: if open.is_empty() { None } else { Some(draft_for(&open)) },
+        verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
+        id: t.id,
+        title,
+        origin: t.origin,
+        app: app.to_string(),
+        project,
+        cwd: t.cwd,
+        transcript: t.transcript,
+        last_event_at: t.last_event_at,
+        state,
+        why,
+        done,
+        todos: t.todos,
+        seen,
+    }
+}
+
+fn ago(secs: i64) -> String {
+    match secs {
+        s if s < 3600 => format!("{} min", s / 60),
+        s if s < 86400 => format!("{} h", s / 3600),
+        s if s == i64::MAX => "a while".into(),
+        s => format!("{} days", s / 86400),
+    }
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}

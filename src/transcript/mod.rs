@@ -37,6 +37,9 @@ pub fn detect(path: &str) -> Option<Harness> {
 pub struct SessionCtx {
     pub session_id: Option<String>,
     pub cwd: Option<String>,
+    /// Codex writes the user's words twice (event_msg and response_item); keep one.
+    pub last_user: Option<String>,
+    pub last_agent: Option<String>,
 }
 
 /// Prompts that a harness injects on the user's behalf. They are not the user's words,
@@ -53,4 +56,53 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("<system-reminder")
         || t.starts_with("[Request interrupted")
         || t.starts_with("This session is being continued")
+        || t.starts_with("<user-prompt-submit-hook")
+        || t.starts_with("<local-command-stdout")
+        || t.starts_with("<bash-")
+        || t.starts_with("<INSTRUCTIONS>")
+        || t.starts_with("<turn_aborted")
+}
+
+/// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs
+/// "[T3 Code: the agent in T3 thread ... sent this message, not the user.]".
+pub fn is_relayed(text: &str) -> bool {
+    let t = text.trim_start();
+    t.starts_with("[T3 Code:")
+        || text.contains("sent this message, not the user")
+        || t.starts_with("<task-notification")
+        || t.starts_with("<teammate-message")
+        || t.starts_with("<subagent")
+}
+
+/// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.
+pub fn user_kind(text: &str) -> Option<crate::model::EventKind> {
+    use crate::model::EventKind;
+    let cleaned = strip_blocks(text);
+    let text = cleaned.trim();
+    if is_injected(text) {
+        None
+    } else if is_relayed(text) {
+        Some(EventKind::Relayed { text: text.to_string() })
+    } else {
+        Some(EventKind::UserPrompt { text: text.to_string() })
+    }
+}
+
+/// Harness notes that ride along inside a user message (reminders, IDE selections). They are
+/// not the user's words, so they are cut out before anything reads the message.
+pub fn strip_blocks(text: &str) -> String {
+    let mut out = text.to_string();
+    for tag in ["system-reminder", "system-note", "ide_selection", "ide_opened_file", "user-prompt-submit-hook"] {
+        let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
+        while let Some(i) = out.find(&open) {
+            match out[i..].find(&close) {
+                Some(j) => out.replace_range(i..i + j + close.len(), ""),
+                None => {
+                    out.truncate(i);
+                    break;
+                }
+            }
+        }
+    }
+    out
 }

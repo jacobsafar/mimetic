@@ -1,7 +1,7 @@
 //! Claude Code transcripts: ~/.claude/projects/<project>/<session>.jsonl
 //! Each line is {type: "user"|"assistant"|..., sessionId, cwd, timestamp, isMeta?, message: {content}}.
 
-use super::{is_injected, SessionCtx};
+use super::{user_kind, SessionCtx};
 use crate::model::{Event, EventKind, Harness, Pointer};
 use serde_json::Value;
 
@@ -29,8 +29,8 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         "user" => {
             match content {
                 Some(Value::String(text)) => {
-                    if !meta && !sidechain && !is_injected(text) {
-                        out.push(mk(EventKind::UserPrompt { text: text.trim().to_string() }, s));
+                    if !meta && !sidechain && let Some(k) = user_kind(text) {
+                        out.push(mk(k, s));
                     }
                 }
                 Some(Value::Array(blocks)) => {
@@ -51,8 +51,8 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
                         }
                     }
                     let text = typed.join("\n");
-                    if !meta && !sidechain && !is_injected(&text) {
-                        out.push(mk(EventKind::UserPrompt { text: text.trim().to_string() }, s));
+                    if !meta && !sidechain && let Some(k) = user_kind(&text) {
+                        out.push(mk(k, s));
                     }
                 }
                 _ => {}
