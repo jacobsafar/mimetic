@@ -471,6 +471,10 @@ fn ask(s: &str) -> Option<String> {
     if ask.split_whitespace().count() < 2 {
         return None;
     }
+    // "keep going", "get it all done": nothing in it could ever be checked off
+    if crate::triage::words(ask).is_empty() {
+        return None;
+    }
     Some(ask.to_string())
 }
 
@@ -618,6 +622,15 @@ mod tests {
             &[],
         );
         assert_eq!(t, vec!["Fix this", "Build to my phone"]);
+    }
+
+    #[test]
+    fn vague_pushes_are_not_todos() {
+        let t = heuristic(
+            "keep working on it. get it all done. make it even better and more interesting. build to my device",
+            &[],
+        );
+        assert_eq!(t, vec!["Build to my device"]);
     }
 
     #[test]

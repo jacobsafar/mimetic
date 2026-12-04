@@ -296,11 +296,38 @@ pub fn still_proof(todo: &str, note: &str) -> bool {
     if tw == 0 || (claim && tw < 2) {
         return false;
     }
-    let (hits, frac) = overlap(todo, &words(body));
     let l = body.to_lowercase();
-    hits >= tw.min(2)
-        && frac >= if claim { 0.6 } else { 0.5 }
-        && (claim || is_check(body) || l.contains("/pull/") || l.contains("merged"))
+    if !claim {
+        // the saved note is clipped, so only the kind of command can be rechecked
+        return is_check(body) || l.contains("/pull/") || l.contains("merged");
+    }
+    let (hits, frac) = overlap(todo, &words(body));
+    hits >= tw.min(2) && frac >= 0.6 && !denies(&l)
+}
+
+/// "the install hasn't seen your phone", "I've stopped it": a report that it did NOT happen.
+fn denies(l: &str) -> bool {
+    [
+        "hasn't",
+        "haven't",
+        "hasnt",
+        "havent",
+        "didn't",
+        "didnt",
+        "won't",
+        "wont ",
+        "not yet",
+        "still waiting",
+        "i've stopped",
+        "couldn't",
+        "can't",
+        "failed",
+        "isn't",
+        "is not",
+        "did not",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
 }
 
 fn is_check(ctx: &str) -> bool {
@@ -379,6 +406,7 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
             is_error: false, ..
         } if (passed && is_check(ctx)) || pr => 0.9,
         EventKind::ToolResult { .. } => 0.0,
+        EventKind::AssistantMessage { .. } if denies(&said.to_lowercase()) => 0.1,
         EventKind::AssistantMessage { .. }
             if l.contains("done")
                 || l.contains("added")

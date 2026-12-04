@@ -360,6 +360,9 @@ impl Engine {
 /// What Mimetic would say as you about the open to-dos. Names at most three, so it reads like a
 /// person and not a checklist dump.
 pub fn draft_for(remaining: &[String]) -> String {
+    // lead with the most specific asks; they're the ones the agent can act on
+    let mut remaining = remaining.to_vec();
+    remaining.sort_by_key(|t| std::cmp::Reverse(crate::triage::words(t).len().min(4)));
     let list = remaining
         .iter()
         .take(3)

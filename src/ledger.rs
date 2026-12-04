@@ -144,7 +144,7 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 2 {
+        if v >= 3 {
             return Ok((0, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -170,7 +170,7 @@ impl Ledger {
                 dropped += 1;
                 continue;
             }
-            if status != "claimed" && status != "done" {
+            if v >= 2 || (status != "claimed" && status != "done") {
                 continue;
             }
             let list: Vec<Evidence> = serde_json::from_str(&ev).unwrap_or_default();
@@ -193,7 +193,29 @@ impl Ledger {
                 params![id, next, serde_json::to_string(&kept)?],
             )?;
         }
-        tx.execute_batch("PRAGMA user_version=2")?;
+        if v == 2 {
+            // version 2 judged clipped notes too harshly. Threads you watch are judged again
+            // from their transcripts: clear their proof and their read position.
+            let watched: Vec<(String, Option<String>)> = {
+                let mut st = tx.prepare("SELECT w.thread_id, t.transcript FROM watched w LEFT JOIN threads t ON t.id=w.thread_id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (id, path) in watched {
+                reopened += tx.execute("UPDATE todos SET status='open', evidence='[]' WHERE thread_id=?1 AND status!='open'", [&id])?;
+                tx.execute("DELETE FROM seen WHERE thread_id=?1", [&id])?;
+                if let Some(p) = path {
+                    let real = std::fs::canonicalize(&p)
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or(p.clone());
+                    tx.execute(
+                        "DELETE FROM offsets WHERE path=?1 OR path=?2",
+                        params![p, real],
+                    )?;
+                }
+            }
+        }
+        tx.execute_batch("PRAGMA user_version=3")?;
         tx.commit()?;
         Ok((dropped, reopened))
     }
