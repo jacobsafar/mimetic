@@ -344,7 +344,8 @@ async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         let due: Vec<(String, u64)> = {
             let e = s.lock().await;
-            let watched = e.ledger.watched().unwrap_or_default();
+            // your chats and their sub-agents
+            let watched = e.watched_all();
             watched
                 .into_iter()
                 .filter_map(|id| {

@@ -95,8 +95,7 @@ impl Ledger {
         }
         // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
         db.execute_batch(
-            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');
-             DELETE FROM todos WHERE thread_id IN (SELECT id FROM threads WHERE origin='agent');",
+            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');",
         )?;
         Ok(Self { db })
     }

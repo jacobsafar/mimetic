@@ -21,6 +21,7 @@ struct Todo: Decodable { let id: Int64; let text: String; let status: String }
 struct ThreadInfo: Decodable {
     let id: String; let title: String; let app: String; let state: String; let why: String
     let todos: [Todo]; let done: Int; let draft: String?
+    let subagents: [String]?
 }
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
@@ -1011,6 +1012,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.behavior = .transient
         pop.contentViewController = NSHostingController(rootView: Card(
             thread: threads[a.threadId], fallback: a.title, up: daemonUp,
+            subagents: (threads[a.threadId]?.subagents ?? []).compactMap { threads[$0] },
             open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
             detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } }
         ))
@@ -1073,7 +1075,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // drops saved before rows were tracked: look for the row by the thread's title once
             if a.anchorText == nil, AXIsProcessTrusted(), Date().timeIntervalSince(d.lastFind) > 5 {
                 d.lastFind = Date()
+                pinNote = "Looking for the row \"\(a.title)\" in \(a.owner)…"
                 if let row = findRow(pid: a.pid, text: a.title), let f = axFrame(row) {
+                    pinNote = "Found the row \"\(a.title)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)))"
                     var b = a
                     b.anchorText = a.title
                     b.ax = f.width - 14
@@ -1128,6 +1132,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
             }
             if wasUp != daemonUp || s != nil { rebuildMenu() }
+            writeStatus()
         }
     }
 
@@ -1189,6 +1194,7 @@ struct Card: View {
     let thread: ThreadInfo?
     let fallback: String
     let up: Bool
+    let subagents: [ThreadInfo]
     let open: () -> Void
     let detach: () -> Void
     @State private var marked: [Int64: String] = [:]
@@ -1237,6 +1243,19 @@ struct Card: View {
                             .padding(.top, 4)
                         }
                         .font(.callout)
+                    }
+                }
+                if !subagents.isEmpty {
+                    let left = subagents.filter { s in s.todos.contains { $0.status != "done" } }
+                    Text("SUB-AGENTS · \(subagents.count - left.count) OF \(subagents.count) FINISHED").font(.caption2).foregroundColor(.secondary)
+                    ForEach(subagents, id: \.id) { s in
+                        let n = s.todos.filter { $0.status != "done" }.count
+                        HStack(spacing: 7) {
+                            Circle().fill(Color(nsColor: Tone.of(s.state).stops[2])).frame(width: 9, height: 9)
+                            Text(s.title).font(.callout).lineLimit(1)
+                            Spacer()
+                            Text(n == 0 ? (s.todos.isEmpty ? "no asks" : "done") : "\(n) left").font(.caption).foregroundColor(.secondary)
+                        }
                     }
                 }
                 if let draft = t.draft, t.state != "done" {

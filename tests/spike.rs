@@ -123,7 +123,7 @@ async fn stop_hook_payload_triggers_a_verdict() {
 }
 
 #[tokio::test]
-async fn relayed_agent_briefs_are_not_your_todos() {
+async fn an_agents_brief_gives_that_thread_its_todos_not_you() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("sub.jsonl");
     let brief = "[T3 Code: the agent in T3 thread Sprout Game sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
@@ -134,10 +134,19 @@ async fn relayed_agent_briefs_are_not_your_todos() {
         .await
         .unwrap();
     let t = &e.ledger.threads().unwrap()[0];
-    assert!(t.todos.is_empty(), "{:?}", t.todos);
+    // what the agent asked for is the sub-agent's to-do list; the thread is marked as the agent's
+    let texts: Vec<&str> = t.todos.iter().map(|x| x.text.as_str()).collect();
+    assert_eq!(texts, vec!["Draw the sprout tiles"], "{texts:?}");
     assert_eq!(t.origin, "agent");
     assert_eq!(t.title.as_deref(), Some("Draw the sprout tiles"));
-    assert_eq!(e.seen["sub-1"][0].verdict, "brief");
+    assert_eq!(e.seen["sub-1"][0].verdict, "to-dos");
+    // and it never shows up when you pick a chat to drop on
+    let req = mimetic::view::MatchRequest {
+        texts: vec!["Draw the sprout tiles".into()],
+        window_title: String::new(),
+        app: String::new(),
+    };
+    assert!(mimetic::view::match_chat(&e, &req).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -464,4 +473,65 @@ async fn what_you_mark_by_hand_stays() {
         ("done".to_string(), "open".to_string())
     );
     assert!(after.iter().find(|t| t.id == open).unwrap().by_you());
+}
+
+#[tokio::test]
+async fn a_watched_chats_sub_agents_are_watched_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p-1.jsonl");
+    let sub_dir = dir.path().join("p-1").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-a1.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-1","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Build the settings page and add dark mode"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-1","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Add the dark mode toggle to the settings page. Write a test for it."}}))
+            + &mk(serde_json::json!({"type":"assistant","sessionId":"p-1","isSidechain":true,"timestamp":"2026-12-02T10:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Working on the toggle."}]}})),
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+        .await
+        .unwrap();
+    e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+        .await
+        .unwrap();
+    let kid = "p-1/agent-a1".to_string();
+    // the brief is the sub-agent's to-dos; the parent keeps only yours
+    let parent_todos: Vec<String> = e
+        .ledger
+        .todos("p-1")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    let kid_todos: Vec<String> = e
+        .ledger
+        .todos(&kid)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(
+        parent_todos.iter().all(|t| !t.contains("toggle")),
+        "{parent_todos:?}"
+    );
+    assert!(
+        kid_todos.iter().any(|t| t.contains("dark mode toggle")),
+        "{kid_todos:?}"
+    );
+    // drop on the parent: the sub-agent comes along, nested under it
+    e.ledger.set_watched(&["p-1".to_string()]).unwrap();
+    assert_eq!(e.children("p-1"), vec![kid.clone()]);
+    assert!(e.watched_all().contains(&kid));
+    let v = serde_json::to_value(mimetic::view::state(&e, 7, false).unwrap()).unwrap();
+    let ts = v["threads"].as_array().unwrap();
+    let k = ts
+        .iter()
+        .find(|t| t["id"] == kid.as_str())
+        .expect("sub-agent listed");
+    assert_eq!(k["parent"], "p-1");
+    let p = ts.iter().find(|t| t["id"] == "p-1").unwrap();
+    assert_eq!(p["subagents"][0], kid.as_str());
 }

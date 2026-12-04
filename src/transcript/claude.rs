@@ -22,8 +22,15 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         .and_then(Value::as_bool)
         .unwrap_or(false);
     let meta = v.get("isMeta").and_then(Value::as_bool).unwrap_or(false);
+    // a sub-agent's own transcript (<session>/subagents/agent-*.jsonl) is its own thread,
+    // "<parent session>/<agent>", so its work and what it was asked are tracked apart
+    let sub = sidechain || path.contains("/subagents/");
     let mk = |kind: EventKind, s: &SessionCtx| Event {
-        session_id: s.session_id.clone().unwrap_or_else(|| file_stem(path)),
+        session_id: match (s.session_id.clone(), sub) {
+            (Some(id), true) => format!("{id}/{}", file_stem(path)),
+            (Some(id), false) => id,
+            (None, _) => file_stem(path),
+        },
         harness: Harness::Claude,
         cwd: s.cwd.clone(),
         timestamp: ts.clone(),
@@ -37,11 +44,8 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
     match ty {
         "user" => match content {
             Some(Value::String(text)) => {
-                if !meta
-                    && !sidechain
-                    && let Some(k) = user_kind(text)
-                {
-                    out.push(mk(k, s));
+                if !meta && let Some(k) = user_kind(text) {
+                    out.push(mk(if sub { as_brief(k) } else { k }, s));
                 }
             }
             Some(Value::Array(blocks)) => {
@@ -63,11 +67,8 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
                     }
                 }
                 let text = typed.join("\n");
-                if !meta
-                    && !sidechain
-                    && let Some(k) = user_kind(&text)
-                {
-                    out.push(mk(k, s));
+                if !meta && let Some(k) = user_kind(&text) {
+                    out.push(mk(if sub { as_brief(k) } else { k }, s));
                 }
             }
             _ => {}
@@ -137,4 +138,12 @@ fn file_stem(path: &str) -> String {
         .file_stem()
         .map(|s| s.to_string_lossy().to_string())
         .unwrap_or_else(|| path.to_string())
+}
+
+/// In a sub-agent's transcript the "user" is the agent that started it.
+fn as_brief(k: EventKind) -> EventKind {
+    match k {
+        EventKind::UserPrompt { text } => EventKind::Relayed { text },
+        k => k,
+    }
 }

@@ -473,6 +473,13 @@ fn ask(s: &str) -> Option<String> {
     }
     // "keep going", "get it all done", "do what you think": nothing in it could be checked off
     let al = ask.to_lowercase();
+    // "don't commit", "never push": rules to keep, not work that can be checked off
+    if ["do not ", "don't ", "dont ", "never "]
+        .iter()
+        .any(|n| al.starts_with(n))
+    {
+        return None;
+    }
     if crate::triage::words(ask).is_empty()
         || al.starts_with("do what you")
         || al.starts_with("do whatever")
@@ -659,8 +666,8 @@ mod tests {
     fn casual_asks_are_found() {
         let t = heuristic("ditch the orbit idea. just make them rows", &[]);
         assert_eq!(t, vec!["Ditch the orbit idea", "Make them rows"]);
-        let t = heuristic("dont color the names", &[]);
-        assert_eq!(t, vec!["Dont color the names"]);
+        let t = heuristic("dont color the names. do NOT commit", &[]);
+        assert!(t.is_empty(), "{t:?}");
         let t = heuristic(
             "can you build this app out so i can see exactly whats goin on",
             &[],

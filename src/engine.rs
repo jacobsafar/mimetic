@@ -148,36 +148,18 @@ impl Engine {
         let (verdict, todo): (&'static str, Option<i64>) = match &ev.kind {
             EventKind::UserPrompt { text } => {
                 self.ledger.set_title(&tid, &title_of(text), "you")?;
-                let mut added = 0;
-                if let Some(pid) = self.ledger.add_prompt(&tid, text, &ev.at)? {
-                    let existing: Vec<String> = self
-                        .ledger
-                        .todos(&tid)?
-                        .into_iter()
-                        .map(|t| t.text)
-                        .collect();
-                    let room = crate::extract::THREAD_CAP.saturating_sub(existing.len());
-                    for t in self
-                        .extractor
-                        .todos(text, &existing)
-                        .await?
-                        .into_iter()
-                        .take(room)
-                    {
-                        self.ledger.add_todo(&tid, Some(pid), &t)?;
-                        added += 1;
-                    }
-                    self.ledger.set_state(&tid, "working")?;
-                }
+                let added = self.add_todos(&tid, text, &ev.at).await?;
                 self.stats.kept += 1;
                 (if added > 0 { "to-dos" } else { "kept" }, None)
             }
             EventKind::Relayed { text } => {
-                // another agent's brief: it names the thread but its lines are not your to-dos
+                // another agent's brief: it names the thread, and what it asks for becomes this
+                // thread's to-dos (a sub-agent's job), never yours
                 self.ledger
                     .set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
+                let added = self.add_todos(&tid, strip_relay_tag(text), &ev.at).await?;
                 self.stats.dropped += 1;
-                ("brief", None)
+                (if added > 0 { "to-dos" } else { "brief" }, None)
             }
             EventKind::ToolCall { name, input } => {
                 self.last_call.insert(
@@ -327,6 +309,78 @@ impl Engine {
             remaining,
             draft,
         }))
+    }
+
+    /// The asks in a message become the thread's to-dos (once per message). Returns how many.
+    async fn add_todos(&mut self, tid: &str, text: &str, at: &Pointer) -> Result<usize> {
+        let mut added = 0;
+        if let Some(pid) = self.ledger.add_prompt(tid, text, at)? {
+            let existing: Vec<String> = self
+                .ledger
+                .todos(tid)?
+                .into_iter()
+                .map(|t| t.text)
+                .collect();
+            let room = crate::extract::THREAD_CAP.saturating_sub(existing.len());
+            for t in self
+                .extractor
+                .todos(text, &existing)
+                .await?
+                .into_iter()
+                .take(room)
+            {
+                self.ledger.add_todo(tid, Some(pid), &t)?;
+                added += 1;
+            }
+            self.ledger.set_state(tid, "working")?;
+        }
+        Ok(added)
+    }
+
+    /// Sub-agents a thread started: Claude Code's own ("<id>/agent-…") and T3 Code's.
+    pub fn children(&self, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let prefix = format!("{id}/");
+        if let Ok(ts) = self.ledger.threads() {
+            out.extend(
+                ts.into_iter()
+                    .map(|t| t.id)
+                    .filter(|t| t.starts_with(&prefix)),
+            );
+        }
+        if let Some(me) = self.t3.get(id) {
+            out.extend(
+                self.t3
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.subagent && t.parent.as_deref() == Some(me.thread_id.as_str())
+                    })
+                    .map(|(sid, _)| sid.clone()),
+            );
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The thread that started this one, if it's a sub-agent.
+    pub fn parent_of(&self, id: &str) -> Option<String> {
+        if let Some((p, _)) = id.split_once('/') {
+            return Some(p.to_string());
+        }
+        let parent = self.t3.get(id).filter(|t| t.subagent)?.parent.clone()?;
+        self.t3
+            .iter()
+            .find(|(_, t)| t.thread_id == parent)
+            .map(|(sid, _)| sid.clone())
+    }
+
+    /// The chats you attached a drop to, plus every sub-agent they started.
+    pub fn watched_all(&self) -> std::collections::HashSet<String> {
+        let mut w = self.ledger.watched().unwrap_or_default();
+        let kids: Vec<String> = w.iter().flat_map(|id| self.children(id)).collect();
+        w.extend(kids);
+        w
     }
 
     /// What the AI judge is asked about a thread: its to-dos and what happened lately.
@@ -554,7 +608,7 @@ pub fn title_of(text: &str) -> String {
 }
 
 /// "[T3 Code: the agent in T3 thread X sent this message, not the user.] Do the art" → "Do the art"
-fn strip_relay_tag(text: &str) -> &str {
+pub fn strip_relay_tag(text: &str) -> &str {
     let t = text.trim_start();
     if t.starts_with('[')
         && let Some(i) = t.find(']')
