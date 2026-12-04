@@ -26,7 +26,8 @@ not as a PR. Agree on the approach there first; a feature PR without that may be
    the PR, don't commit them).
 3. **Keep Mimetic's promises.** It stays read-only, local and private, and "done" needs proof. See
    [AGENTS.md](AGENTS.md#what-we-never-compromise-on).
-4. **No personal data.** Never commit real transcripts, ledgers, logs, keys or paths with your user name.
+4. **No personal data.** Never commit real transcripts, ledgers, logs, keys or paths with your user
+   name, and commit with your GitHub noreply email. CI's privacy check fails a PR that has them.
 5. **Say if an agent did the work.** End the PR description with the model and harness. Agent PRs
    are welcome; you're responsible for what you submit.
 6. **Keep it mergeable.** Rebase when it conflicts. A conflicting PR with no activity for 14 days
@@ -41,6 +42,7 @@ You need Rust (stable). The Mac app also needs macOS on Apple silicon and Xcode'
 
 ```sh
 git clone https://github.com/jacobsafar/mimetic && cd mimetic
+git config core.hooksPath .githooks   # privacy check before every commit
 cargo test
 cargo run -- ingest tests/fixtures/claude.jsonl --dry --stop    # one transcript, in-memory ledger
 MIMETIC_DB=/tmp/mimetic-dev.db MIMETIC_PORT=7458 cargo run -- daemon   # leaves your real ledger alone

@@ -29,8 +29,13 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
   and `MIMETIC_PORT=7458`. Never edit `~/.claude`, `~/.codex` or `~/.t3`.
 - **Killing by pattern.** Don't `pkill -f mimetic`: the person's own Mimetic is running. Stop only
   the process you started.
-- **Committing their data.** Never commit real transcripts, ledgers, logs, paths with a real user
-  name, team IDs or keys. Fixtures are made up (`/Users/you/acme/...`).
+- **Committing their data.** This repo is public. Never commit real transcripts, ledgers, logs,
+  paths with a real user name, team IDs or keys, and never copy text from the person's own chats
+  into code, tests, commits or PRs: no names of people, their projects or apps, their company,
+  or their email. Fixtures and examples are made up (`/Users/you/acme/...`, "add dark mode").
+  Commit as a noreply address. `scripts/privacy-check.sh` runs in CI and as the pre-commit hook
+  (`git config core.hooksPath .githooks`); it also reads a personal denylist kept outside the
+  repo at `~/.config/mimetic/denylist`.
 
 ## Verifying
 
