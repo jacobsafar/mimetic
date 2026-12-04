@@ -791,3 +791,25 @@ async fn the_judge_is_told_not_to_expect_shipping() {
     let (prompt, _) = e.review_prompt("t").unwrap().unwrap();
     assert!(prompt.contains("not whether it shipped"), "{prompt}");
 }
+
+#[tokio::test]
+async fn the_change_that_does_the_ask_counts_as_done() {
+    use mimetic::engine::Seen;
+    let mut e = engine();
+    e.ledger
+        .add_todo("t", None, "Add the welcome line on the launch screen")
+        .unwrap();
+    e.seen.entry("t".into()).or_default().push_back(Seen {
+        at: None,
+        line: 120,
+        kind: "tool_result",
+        text: "The file LaunchView.swift has been updated: Text(\"Welcome back\")".into(),
+        verdict: "kept",
+        todo: None,
+    });
+    let (prompt, ids) = e.review_prompt("t").unwrap().unwrap();
+    assert!(prompt.contains("the change that does it"), "{prompt}");
+    let answer = r#"[{"id":1,"status":"done","line":120,"why":"launch screen edited to say it"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    assert_eq!(e.ledger.todos("t").unwrap()[0].status, "done");
+}
