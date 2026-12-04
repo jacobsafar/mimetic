@@ -1242,7 +1242,7 @@ struct SettingsView: View {
                         Spacer()
                         if let st = providers[k] {
                             if st.signed_in {
-                                Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
+                                SwiftUI.Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
                             } else if st.installed {
                                 Button("Sign in…") { signIn(k, st) }
                             } else {
