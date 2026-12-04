@@ -305,11 +305,12 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
             let title = t.title.trim_end_matches('…').to_lowercase();
             // the drop landed on a row or header showing exactly this title (T3's sidebar)
             if title.len() >= 4
-                && req
-                    .texts
-                    .iter()
-                    .take(6)
-                    .any(|x| x.trim().to_lowercase() == title)
+                && req.texts.iter().take(6).any(|x| {
+                    // the row may be cut short to fit the sidebar ("Identify Attached Ima…")
+                    let row = x.trim().to_lowercase();
+                    let cut = row.trim_end_matches('…').trim_end_matches("...").trim_end();
+                    row == title || (cut.chars().count() >= 12 && title.starts_with(cut))
+                })
             {
                 s += 2.0;
             } else if title.len() >= 6

@@ -302,6 +302,22 @@ async fn t3_title_wins_and_exact_sidebar_text_matches() {
     };
     let c = mimetic::view::match_chat(&e, &req).unwrap();
     assert!(c[0].score >= 2.0, "{}", c[0].score);
+    // a sidebar too narrow for the whole title cuts it short
+    e.t3.get_mut("5f1c2b7e-claude-sample").unwrap().title =
+        "Billing kickoff for the web app".into();
+    for row in [
+        "Billing kickoff for th…",
+        "Billing kickoff for th...",
+        "Billing kickoff for th",
+    ] {
+        let req = mimetic::view::MatchRequest {
+            texts: vec![row.into()],
+            window_title: "T3 Code".into(),
+            app: "T3 Code".into(),
+        };
+        let c = mimetic::view::match_chat(&e, &req).unwrap();
+        assert!(c[0].score >= 2.0, "{row}: {}", c[0].score);
+    }
 }
 
 #[tokio::test]
