@@ -2,8 +2,9 @@
 
 An overwatcher for your AI coding threads. Mimetic reads your Claude Code, Codex and T3 Code
 threads on your Mac, turns **your own words** into a to-do list, and checks each item off only
-when it sees proof: a passing build or test run, an install, a merged PR. When an agent stops
-with work still open, Mimetic drafts what you'd say to push it on.
+when it sees proof: a passing build or test run, an install, or the PR you asked for. When an agent stops with work still open, Mimetic drafts what you'd say to push it
+on. It makes sure you get what you asked for; it isn't in charge of shipping, so it never adds a
+PR, merge or deploy you didn't ask for.
 
 It is **read-only**: it never types into a chat and never adds anything to an agent's context.
 
@@ -43,8 +44,10 @@ and Codex so it hears the moment an agent stops.
 - **To-dos come from your words only.** A sentence counts when it asks for work ("add billing",
   "build to my phone"). Pasted output, descriptions, questions and vague pushes ("keep going")
   don't. Briefs that another agent or a coordinator wrote into a thread are never your to-dos.
-- **Done means proof.** A to-do is done when a check the agent ran passed (a build, test run,
-  install or PR). An agent saying "done" only makes it *claimed*. With the judge on, Claude or
+- **Done means proof.** A to-do is done when a check the agent ran passed (a build, test run or
+  install, or a PR when you asked for one). An agent saying
+  "done" only makes it *claimed*. When you drop on a chat that's already going, the drop asks you
+  about anything it can't see proof for. With the judge on, Claude or
   Codex reviews each watched chat after it changes and can also mark an item as not a to-do.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as

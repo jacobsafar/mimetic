@@ -770,3 +770,24 @@ fn you_can_say_something_is_not_a_todo() {
     assert_eq!(t.status, "dropped");
     assert!(t.by_you());
 }
+
+#[tokio::test]
+async fn the_judge_is_told_not_to_expect_shipping() {
+    let mut e = engine();
+    e.ledger
+        .add_todo("t", None, "Add the welcome line on the launch screen")
+        .unwrap();
+    e.seen
+        .entry("t".into())
+        .or_default()
+        .push_back(mimetic::engine::Seen {
+            at: None,
+            line: 1,
+            kind: "assistant",
+            text: "working".into(),
+            verdict: "kept",
+            todo: None,
+        });
+    let (prompt, _) = e.review_prompt("t").unwrap().unwrap();
+    assert!(prompt.contains("not whether it shipped"), "{prompt}");
+}

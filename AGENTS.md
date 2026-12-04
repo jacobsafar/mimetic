@@ -16,6 +16,8 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
    by Mimetic for sign-in; API keys, if any, live in the Keychain.
 3. **Proof, not claims.** "Done" needs a passing check the agent ran (build, test, install, PR).
    An agent saying so is only "claimed". Don't loosen this to make a demo look better.
+   Mimetic makes sure what the person asked for gets done; it isn't in charge of shipping, so it
+   never expects or adds a PR, merge or deploy nobody asked for.
 4. **Your words only.** To-dos come from what the person typed, never from pasted output, agent
    briefs or coordinator relays.
 5. **Small and obvious.** Prefer the smallest change that makes the right behavior unsurprising.
