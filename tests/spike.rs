@@ -1422,3 +1422,51 @@ async fn the_judge_is_asked_only_at_a_stop_with_something_new() {
     assert!(later.contains("Step 30 of the review fixes."));
     assert!(!later.contains("I'll start with the plans."), "{later}");
 }
+
+#[tokio::test]
+async fn a_t3_chat_moved_to_another_account_is_still_your_chat() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    // T3 moved the chat to another account: a new session that opens with its context handoff
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("handoff-sample.jsonl");
+    let text = std::fs::read_to_string(fixture("claude.jsonl"))
+        .unwrap()
+        .replace("5f1c2b7e-claude-sample", "handoff-sample")
+        .replace("2026-12-02", "2026-12-03")
+        .replace(
+            "\"content\": \"Add Stripe billing",
+            "\"content\": \"Context handoff (full_thread_summary): Add Stripe billing",
+        );
+    std::fs::write(&moved, text).unwrap();
+    e.ingest_file(Harness::Claude, moved.to_str().unwrap())
+        .await
+        .unwrap();
+    let chat = mimetic::t3::T3Thread {
+        thread_id: "t1".into(),
+        title: "Billing kickoff".into(),
+        project: None,
+        subagent: false,
+        parent: None,
+        archived: false,
+        settled: false,
+        last_visited: None,
+    };
+    e.t3.insert("5f1c2b7e-claude-sample".into(), chat.clone());
+    e.t3.insert("handoff-sample".into(), chat);
+    let st = mimetic::view::state(&e, 9999, true).unwrap();
+    assert!(st.threads.iter().all(|t| t.origin == "you"));
+    let req = mimetic::view::MatchRequest {
+        texts: vec![],
+        window_title: String::new(),
+        app: "T3 Code".into(),
+    };
+    let c = mimetic::view::match_chat(&e, &req).unwrap();
+    // offered once, as the session the chat lives in now
+    assert_eq!(
+        c.iter().map(|x| x.id.as_str()).collect::<Vec<_>>(),
+        vec!["handoff-sample"]
+    );
+}

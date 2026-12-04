@@ -183,10 +183,12 @@ fn view(
                 project.clone()
             }
         });
-    let origin = if t3.is_some_and(|x| x.subagent) {
-        "agent".to_string()
-    } else {
-        t.origin.clone()
+    // T3 knows which of its chats are sub-agents; a chat it lists as its own is yours, even one
+    // that starts with T3's "Context handoff" after it moved the chat to another account
+    let origin = match t3 {
+        Some(x) if x.subagent => "agent".to_string(),
+        Some(_) => "you".to_string(),
+        None => t.origin.clone(),
     };
     let decisions = t
         .verdicts
@@ -275,10 +277,27 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
     let sw: std::collections::HashSet<String> = crate::triage::words(&screen).into_iter().collect();
     let wt = req.window_title.to_lowercase();
     let st = state(e, 7, true)?;
+    // a T3 chat moved to another account is one chat in two sessions: offer the newest
+    let newest: std::collections::HashSet<String> = {
+        let mut by_chat: std::collections::HashMap<&str, (&str, &str)> = Default::default();
+        for t in &st.threads {
+            if let Some(x) = e.t3.get(&t.id) {
+                let at = t.last_event_at.as_deref().unwrap_or_default();
+                let n = by_chat.entry(x.thread_id.as_str()).or_insert((&t.id, at));
+                if at > n.1 {
+                    *n = (&t.id, at);
+                }
+            }
+        }
+        by_chat.values().map(|(id, _)| id.to_string()).collect()
+    };
     let mut out = Vec::new();
     for t in st.threads {
         // sub-agent sessions aren't chats you'd drop onto
         if t.origin == "agent" {
+            continue;
+        }
+        if e.t3.contains_key(&t.id) && !newest.contains(&t.id) {
             continue;
         }
         // a drop on T3 Code is a T3 thread; a drop anywhere else isn't
