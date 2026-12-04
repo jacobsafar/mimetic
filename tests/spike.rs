@@ -1198,6 +1198,11 @@ async fn a_nudge_is_sent_only_into_a_chat_you_switched_sending_on_for() {
         .map(|v| v.kind.clone())
         .collect();
     assert!(kinds.contains(&"nudged".to_string()), "{kinds:?}");
+    // the dashboard says it spoke, and what it said, not that it only would
+    let st = mimetic::view::state(&e, 9999, true).unwrap();
+    let t = &st.threads[0];
+    assert_eq!(t.spoke.as_ref().unwrap().detail, n.draft);
+    assert!(t.why.contains("spoke up as you"), "{}", t.why);
 
     // never twice in a row: when the agent stops again right after a nudge, it's left alone
     let mut e = engine();
