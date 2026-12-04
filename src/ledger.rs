@@ -342,6 +342,20 @@ impl Ledger {
             .unwrap_or((0, 0)))
     }
 
+    /// Read a thread's transcript again from the start: forget where reading stopped and what was seen.
+    pub fn reread(&self, thread: &str, path: &str) -> Result<()> {
+        let real = std::fs::canonicalize(path)
+            .map(|x| x.to_string_lossy().to_string())
+            .unwrap_or(path.to_string());
+        self.db.execute(
+            "DELETE FROM offsets WHERE path=?1 OR path=?2",
+            params![path, real],
+        )?;
+        self.db
+            .execute("DELETE FROM seen WHERE thread_id=?1", [thread])?;
+        Ok(())
+    }
+
     pub fn set_offset(&self, path: &str, bytes: u64, lines: u64) -> Result<()> {
         self.db.execute(
             "INSERT INTO offsets(path, bytes, lines) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=?2, lines=?3",

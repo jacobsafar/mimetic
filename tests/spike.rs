@@ -535,3 +535,68 @@ async fn a_watched_chats_sub_agents_are_watched_too() {
     let p = ts.iter().find(|t| t["id"] == "p-1").unwrap();
     assert_eq!(p["subagents"][0], kid.as_str());
 }
+
+#[tokio::test]
+async fn a_sub_agent_read_before_briefs_counted_is_read_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let parent = dir.path().join("p-2.jsonl");
+    let sub_dir = dir.path().join("p-2").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-b2.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-2","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Ship the billing page"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-2","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Add the invoice table to the billing page."}}))
+            + &mk(serde_json::json!({"type":"assistant","sessionId":"p-2","isSidechain":true,"timestamp":"2026-12-02T10:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Working on the table."}]}})),
+    )
+    .unwrap();
+    let kid = "p-2/agent-b2";
+    {
+        let mut e = Engine::new(
+            Ledger::open(&db).unwrap(),
+            Extractor::Heuristic,
+            Judge::Heuristic,
+        );
+        e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+            .await
+            .unwrap();
+        e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+            .await
+            .unwrap();
+    }
+    // an older Mimetic read the brief and kept nothing from it
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("DELETE FROM todos WHERE thread_id=?1", [kid])
+            .unwrap();
+        c.execute("DELETE FROM prompts WHERE thread_id=?1", [kid])
+            .unwrap();
+    }
+    let mut e = Engine::new(
+        Ledger::open(&db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    );
+    e.ledger.set_watched(&["p-2".to_string()]).unwrap();
+    assert!(e.ledger.todos(kid).unwrap().is_empty());
+    assert_eq!(e.catch_up().await.unwrap(), 1);
+    let todos: Vec<String> = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(
+        todos.iter().any(|t| t.contains("invoice table")),
+        "{todos:?}"
+    );
+    // what it saw isn't doubled, and it's read again only once
+    let seen = e.seen.get(kid).map(|q| q.len()).unwrap_or(0);
+    assert!(seen <= 2, "{seen}");
+    assert_eq!(e.catch_up().await.unwrap(), 0);
+    // the parent you dropped on is never read again this way
+    assert_eq!(e.ledger.todos("p-2").unwrap().len(), 1);
+}

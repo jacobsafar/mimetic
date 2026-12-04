@@ -550,25 +550,62 @@ func clipOf(_ el: AXUIElement) -> AXUIElement? {
     return nil
 }
 
-/// Find a row again by its text, after the app rebuilt its list (scrolling, switching chats).
-func findRow(pid: pid_t, text: String) -> AXUIElement? {
-    guard !text.isEmpty else { return nil }
-    let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    var queue = (ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+/// Every text inside an element (a few levels down), to match a row whose title sits beside a time or a badge.
+func rowTexts(_ el: AXUIElement) -> [String] {
+    var out: [String] = []
+    var queue = [el]
     var n = 0
-    while !queue.isEmpty && n < 4000 {
+    while !queue.isEmpty && n < 60 {
         let e = queue.removeFirst()
         n += 1
-        if [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains(where: { axText(e, $0)?.trimmingCharacters(in: .whitespacesAndNewlines) == text }) {
-            var cur = e
+        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { out.append(s) }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return out
+}
+
+/// A row's text is the thread's title, or the title cut short with "…", or the title with more after it.
+func sameTitle(_ a: String, _ b: String) -> Bool {
+    let x = a.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
+    let y = b.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
+    guard !x.isEmpty, !y.isEmpty else { return false }
+    if x == y { return true }
+    let short = x.count < y.count ? x : y
+    return short.count >= 8 && (x.hasPrefix(y) || y.hasPrefix(x))
+}
+
+/// Find the row that shows `text` by hit-testing down a few columns of the window, the way your
+/// eye would scan the sidebar. Much faster than walking the whole tree of an Electron app.
+/// Runs off the main thread; returns the row, its own text, and what was seen (for app-status.json).
+func findRowAlong(pid: pid_t, xs: [CGFloat], top: CGFloat, bottom: CGFloat, text: String) -> (AXUIElement, String)? {
+    guard !text.isEmpty, bottom > top else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var seen = Set<String>()
+    for x in xs {
+        var y = top + 8
+        while y < bottom - 4 {
+            defer { y += 10 }
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit) == .success, var cur = hit else { continue }
             for _ in 0..<12 {
-                if isRow(cur) && rowText(cur) == text { return cur }
+                let role = axText(cur, kAXRoleAttribute) ?? ""
+                if role == kAXWindowRole { break }
+                if isRow(cur), let f = axFrame(cur) {
+                    let key = "\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width))"
+                    if seen.insert(key).inserted, let t = rowTexts(cur).first(where: { sameTitle($0, text) }) {
+                        return (cur, t)
+                    }
+                    // skip the rest of this row
+                    y = max(y, f.maxY - 10)
+                    break
+                }
                 guard let parent = ax(cur, kAXParentAttribute) else { break }
                 cur = parent as! AXUIElement
             }
         }
-        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
     }
     return nil
 }
@@ -596,6 +633,9 @@ final class Drop {
     var anchor: AXUIElement?
     var clip: AXUIElement?
     var lastFind = Date.distantPast
+    /// a row search is running in the background
+    var finding = false
+    var lastCheck = Date.distantPast
     let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
     let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
     var attachment: Attachment?
@@ -945,10 +985,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.ay = nil
         guard AXIsProcessTrusted() else { pinNote = "Accessibility is off, so the drop is pinned to the window"; writeStatus(); return }
         // the row under the drop, or else the row that shows this thread's title
-        var found = rowAt(pid: pid, p)
-        if found == nil, let row = findRow(pid: pid, text: a.title) { found = (row, a.title) }
-        guard let (row, text) = found, let f = axFrame(row) else {
-            pinNote = "No chat row found under the drop: " + axChain(pid: pid, p)
+        guard let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else {
+            pinNote = "No chat row under the drop, looking for \"\(a.title)\" nearby: " + axChain(pid: pid, p)
             writeStatus()
             return
         }
@@ -1053,6 +1091,41 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for d in drops where d.panel.isVisible { d.view.phase += 0.08 }
     }
 
+    func findInBackground(_ d: Drop, _ a: Attachment, _ w: Win) {
+        d.finding = true
+        d.lastFind = Date()
+        let text = a.anchorText ?? a.title
+        let b = w.bounds
+        // the drop's own column first, then the usual places a sidebar sits
+        let xs = [b.minX + a.dx, b.minX + 80, b.minX + 160, b.minX + 240].filter { $0 > b.minX && $0 < b.maxX }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = Date()
+            let found = findRowAlong(pid: a.pid, xs: xs, top: b.minY, bottom: b.maxY, text: text)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                d.finding = false
+                guard d.attachment?.threadId == a.threadId else { return }
+                guard let (row, t) = found, let f = axFrame(row) else {
+                    if a.anchorText == nil { self.pinNote = "Looked for the row \"\(text)\" in \(a.owner) (\(ms) ms), not found yet" ; self.writeStatus() }
+                    return
+                }
+                d.anchor = row
+                d.clip = clipOf(row)
+                if d.attachment?.anchorText == nil {
+                    var c = a
+                    c.anchorText = t
+                    c.ax = f.width - 14
+                    c.ay = f.height / 2
+                    d.attachment = c
+                    self.save()
+                }
+                self.pinNote = "Following the row \"\(t)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)), found in \(ms) ms)"
+                self.writeStatus()
+            }
+        }
+    }
+
     func track() {
         let wins = onscreenWindows()
         for d in drops {
@@ -1072,27 +1145,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
             // on a chat row: follow the row, and hide while it's scrolled out of sight
-            // drops saved before rows were tracked: look for the row by the thread's title once
-            if a.anchorText == nil, AXIsProcessTrusted(), Date().timeIntervalSince(d.lastFind) > 5 {
-                d.lastFind = Date()
-                pinNote = "Looking for the row \"\(a.title)\" in \(a.owner)…"
-                if let row = findRow(pid: a.pid, text: a.title), let f = axFrame(row) {
-                    pinNote = "Found the row \"\(a.title)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)))"
-                    var b = a
-                    b.anchorText = a.title
-                    b.ax = f.width - 14
-                    b.ay = f.height / 2
-                    d.attachment = b
-                    d.anchor = row
-                    d.clip = clipOf(row)
-                    save()
-                    continue
-                }
+            // no row yet (dropped beside it, or saved before rows were tracked), or the row was rebuilt
+            // after a scroll: look for it by its text in the background, then follow it
+            if AXIsProcessTrusted(), d.anchor == nil, !d.finding,
+               Date().timeIntervalSince(d.lastFind) > (a.anchorText == nil ? 4 : 1) {
+                findInBackground(d, a, w)
             }
             if a.anchorText != nil, AXIsProcessTrusted() {
-                if d.anchor == nil, Date().timeIntervalSince(d.lastFind) > 1.5 {
-                    d.lastFind = Date()
-                    if let row = findRow(pid: a.pid, text: a.anchorText ?? "") { d.anchor = row; d.clip = clipOf(row) }
+                // lists reuse their rows when they scroll: make sure this one still shows our thread
+                if let row = d.anchor, Date().timeIntervalSince(d.lastCheck) > 1 {
+                    d.lastCheck = Date()
+                    if !rowTexts(row).contains(where: { sameTitle($0, a.anchorText ?? "") }) { d.anchor = nil }
                 }
                 guard let row = d.anchor, let f = axFrame(row), f.width > 0, f.height > 0 else {
                     d.anchor = nil

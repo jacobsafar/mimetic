@@ -380,9 +380,17 @@ async fn t3_titles(shared: Shared) {
         let map = tokio::task::spawn_blocking(mimetic::t3::load)
             .await
             .unwrap_or_default();
+        let mut e = shared.lock().await;
         if !map.is_empty() {
-            shared.lock().await.t3 = map;
+            e.t3 = map;
         }
+        // sub-agents of your chats whose brief was read before it counted
+        if let Ok(n) = e.catch_up().await
+            && n > 0
+        {
+            eprintln!("mimetic: read {n} sub-agents again for their briefs");
+        }
+        drop(e);
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
 }

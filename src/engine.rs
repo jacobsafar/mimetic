@@ -8,7 +8,7 @@ use crate::transcript;
 use crate::triage::{Judge, Keep};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub struct Engine {
     pub counts: HashMap<String, u64>,
     /// T3 Code's own titles and sub-agent marks, by Claude session id (refreshed by the daemon).
     pub t3: HashMap<String, crate::t3::T3Thread>,
+    /// sub-agents already read again once (see `catch_up`)
+    reread: HashSet<String>,
 }
 
 pub const SEEN_CAP: usize = 300;
@@ -94,6 +96,7 @@ impl Engine {
             seen,
             counts: HashMap::new(),
             t3: HashMap::new(),
+            reread: HashSet::new(),
         }
     }
 
@@ -381,6 +384,32 @@ impl Engine {
         let kids: Vec<String> = w.iter().flat_map(|id| self.children(id)).collect();
         w.extend(kids);
         w
+    }
+
+    /// Sub-agents of your chats whose brief was read before briefs became to-dos (or before the
+    /// chat was watched) get their transcript read again once, so what they were asked shows up.
+    pub async fn catch_up(&mut self) -> Result<usize> {
+        let mut n = 0;
+        for id in self.watched_all() {
+            if self.parent_of(&id).is_none() || !self.reread.insert(id.clone()) {
+                continue;
+            }
+            if !self.ledger.prompts(&id)?.is_empty() {
+                continue;
+            }
+            let Some(t) = self.ledger.threads()?.into_iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let (Some(path), Some(h)) = (t.transcript, Harness::parse(&t.harness)) else {
+                continue;
+            };
+            self.ledger.reread(&id, &path)?;
+            self.seen.remove(&id);
+            if self.ingest_file(h, &path).await.is_ok() {
+                n += 1;
+            }
+        }
+        Ok(n)
     }
 
     /// What the AI judge is asked about a thread: its to-dos and what happened lately.
