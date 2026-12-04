@@ -560,6 +560,36 @@ impl Ledger {
         Ok(())
     }
 
+    /// Every thread's id, without its to-dos and history.
+    pub fn thread_ids(&self) -> Result<Vec<String>> {
+        let mut st = self.db.prepare_cached("SELECT id FROM threads")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Sub-agent threads recorded under a chat (`<chat>/<agent>`).
+    pub fn ids_under(&self, id: &str) -> Result<Vec<String>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT id FROM threads WHERE substr(id, 1, length(?1) + 1) = ?1 || '/'",
+        )?;
+        let rows = st.query_map([id], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// One thread's transcript and harness, without loading the rest.
+    pub fn transcript_of(&self, id: &str) -> Result<Option<(String, String)>> {
+        let mut st = self
+            .db
+            .prepare_cached("SELECT transcript, harness FROM threads WHERE id=?1")?;
+        let mut rows = st.query_map([id], |r| {
+            Ok((r.get::<_, Option<String>>(0)?, r.get::<_, String>(1)?))
+        })?;
+        Ok(match rows.next().transpose()? {
+            Some((Some(p), h)) => Some((p, h)),
+            _ => None,
+        })
+    }
+
     pub fn threads(&self) -> Result<Vec<Thread>> {
         let mut st = self.db.prepare_cached(
             "SELECT id, harness, cwd, transcript, state, last_event_at, title, origin FROM threads ORDER BY last_event_at DESC",

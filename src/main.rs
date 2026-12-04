@@ -786,7 +786,7 @@ async fn ingest(path: &str, harness: Option<String>, dry: bool, stop: bool) -> R
         e.stats.dropped, e.stats.attended, e.stats.kept
     );
     if stop {
-        let ids: Vec<String> = e.ledger.threads()?.into_iter().map(|t| t.id).collect();
+        let ids: Vec<String> = e.ledger.thread_ids()?;
         for id in ids {
             match e.on_stop(&id)? {
                 Some(n) => println!("\nWould say as you in {}: \"{}\"", short(&id), n.draft),

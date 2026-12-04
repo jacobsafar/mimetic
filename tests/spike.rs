@@ -1325,3 +1325,42 @@ async fn jev_picks_what_you_would_say_over_the_agents_own_pick() {
     let d = &s.threads[0].decisions[0];
     assert!(!d.flagged && (d.confidence - 0.8).abs() < 1e-9);
 }
+
+#[test]
+fn the_dashboard_answers_quickly_with_hundreds_of_chats() {
+    // hundreds of chats with to-dos used to take minutes: each chat's sub-agents were found by
+    // loading every chat's to-dos again
+    let e = engine();
+    let now = chrono::Utc::now().to_rfc3339();
+    for i in 0..700 {
+        let id = format!("chat-{i}");
+        e.ledger
+            .upsert_thread(&id, "claude", Some("/Users/you/acme/web"), None, Some(&now))
+            .unwrap();
+        let at = mimetic::model::Pointer {
+            path: format!("/Users/you/.claude/projects/acme/{id}.jsonl"),
+            line: 1,
+        };
+        let p = e
+            .ledger
+            .add_prompt(
+                &id,
+                "Add dark mode to the settings page and a test for it",
+                &at,
+            )
+            .unwrap();
+        for k in 0..6 {
+            e.ledger
+                .add_todo(&id, p, &format!("Add dark mode part {k}"))
+                .unwrap();
+        }
+    }
+    let t0 = std::time::Instant::now();
+    let s = mimetic::view::state(&e, 30, true).unwrap();
+    assert_eq!(s.threads.len(), 700);
+    assert!(
+        t0.elapsed() < std::time::Duration::from_secs(5),
+        "took {:?}",
+        t0.elapsed()
+    );
+}
