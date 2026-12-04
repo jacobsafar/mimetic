@@ -90,7 +90,8 @@ async fn codex_rollout_is_read_and_env_context_is_ignored() {
 #[tokio::test]
 async fn reingest_only_reads_new_lines() {
     let dir = tempfile::tempdir().unwrap();
-    let p = dir.path().join("t.jsonl");
+    // the ledger keeps a file's real path; macOS's temp folder is a link (/var -> /private/var)
+    let p = std::fs::canonicalize(dir.path()).unwrap().join("t.jsonl");
     let src = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
     let lines: Vec<&str> = src.lines().collect();
     std::fs::write(&p, lines[..3].join("\n") + "\n").unwrap();
