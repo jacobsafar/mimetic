@@ -107,6 +107,8 @@ const TONE={needs_you:"gold",failing:"crimson",speaking:"cobalt",working:"silver
 const SHORT={gold:"Needs you",crimson:"Failing",cobalt:"Speaking",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const WORD={gold:"Needs you",crimson:"Failing",cobalt:"Would speak up as you",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const FB=window.METAL_FB||{};
+// inside the Mac app, the dashboard can open a chat and detach it
+const app=window.webkit?.messageHandlers?.mimetic;
 const wordOf=t=>{const k=toneOf(t);return k==="cobalt"&&t.spoke?"Spoke up as you":WORD[k]};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
@@ -259,7 +261,7 @@ function renderPanel(){
     ${decisionsHTML(t)}
     ${t.spoke&&tone==="cobalt"?`<div class="say"><div class="h">Said as you at ${esc(time(t.spoke.at))}</div><p>${esc(t.spoke.detail)}</p><div class="h" style="color:#6b737c">The agent got this as Stop hook feedback, so ${esc(t.app)} shows it as a hook note, not as a message from you.</div></div>`
     :t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":t.send?"Says as you when the agent stops":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">${t.send?"Speaking for you is on in this chat.":"Only drafted."}</div></div>`:""}
-    ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button></div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops, Mimetic sends your next message: the nudge, or your answer to its question. Never for a step that can't be undone.</div>`}
+    ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button>${app?`<button class="btn" data-openchat="1">Open chat</button><button class="btn" data-detach="1">Detach</button>`:""}</div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops, Mimetic sends your next message: the nudge, or your answer to its question. Never for a step that can't be undone.</div>`}
     ${t.todos.length?todosHTML(t):`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
     <details class="seen"${seenOpen?" open":""} id="seen"><summary>${data.mode.triage==="jev"?"What Jev saw":"What Mimetic saw"} <small>${t.seen.length} recent events, newest first</small></summary>${seen||'<div class="ev"><span>Nothing since Mimetic started.</span></div>'}</details>
     <div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
@@ -278,6 +280,8 @@ document.addEventListener("click",e=>{
     fetch("/api/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:sel,on:b.dataset.send==="1"})}).then(poll);
     return;
   }
+  if(b.dataset.openchat&&app){app.postMessage({open:sel});return}
+  if(b.dataset.detach&&app){app.postMessage({detach:sel});sel=null;history.replaceState(null,""," ");setTimeout(poll,600);renderPanel();return}
   if(b.dataset.decide){
     b.disabled=true;
     fetch("/api/decision",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:sel,at:b.dataset.decide,choice:+b.dataset.choice})}).then(poll);

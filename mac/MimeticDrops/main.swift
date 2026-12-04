@@ -495,6 +495,33 @@ func onscreenWindows() -> [Win] {
 
 func topWindow(at p: CGPoint, in wins: [Win]) -> Win? { wins.first { $0.layer == 0 && $0.bounds.contains(p) } }
 
+/// T3 Code has no link to a thread, so open it the way you would: press its row in the sidebar
+/// (the first button or link whose text is the thread's title). Needs Accessibility.
+func pressRow(pid: pid_t, title: String) -> Bool {
+    guard AXIsProcessTrusted(), title.count >= 4 else { return false }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    let want = title.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…"))
+    guard let win = ax(app, kAXFocusedWindowAttribute) ?? (ax(app, kAXWindowsAttribute) as? [AXUIElement])?.first else { return false }
+    var queue = [win as! AXUIElement]
+    var seen = 0
+    while !queue.isEmpty && seen < 3000 {
+        let n = queue.removeFirst()
+        seen += 1
+        let role = axText(n, kAXRoleAttribute) ?? ""
+        if ["AXButton", "AXLink", "AXRow", "AXCell", "AXGroup"].contains(role) {
+            for a in [kAXTitleAttribute, kAXDescriptionAttribute, kAXValueAttribute] {
+                guard let t = axText(n, a)?.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…")), t.count >= 4 else { continue }
+                if t == want || (t.count >= 12 && want.hasPrefix(t)) || t.hasPrefix(want) {
+                    return AXUIElementPerformAction(n, kAXPressAction as CFString) == .success
+                }
+            }
+        }
+        if let kids = ax(n, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return false
+}
+
 func ax(_ el: AXUIElement, _ attr: String) -> CFTypeRef? {
     var v: CFTypeRef?
     return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil
@@ -606,7 +633,7 @@ final class MenuAction: NSObject {
     @objc func fire() { run() }
 }
 
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler {
     static var shared: AppDelegate?
     var status: NSStatusItem!
     var tray = FloatPanel(size: NSSize(width: 176, height: 50))
@@ -667,7 +694,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             w.title = "Mimetic"
             w.isReleasedWhenClosed = false
             w.appearance = NSAppearance(named: .darkAqua)
-            let web = WKWebView(frame: w.contentView!.bounds)
+            let cfg = WKWebViewConfiguration()
+            // the dashboard's "Open chat" and "Detach" buttons reach the app through this
+            cfg.userContentController.add(self, name: "mimetic")
+            let web = WKWebView(frame: w.contentView!.bounds, configuration: cfg)
             web.autoresizingMask = [.width, .height]
             w.contentView?.addSubview(web)
             w.center()
@@ -686,6 +716,53 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
         NSApp.activate(ignoringOtherApps: true)
         dashboard?.makeKeyAndOrderFront(nil)
+    }
+
+    func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
+        guard let body = m.body as? [String: String] else { return }
+        if let id = body["open"] { openChat(id) }
+        if let id = body["detach"] { detach(id) }
+    }
+
+    /// Bring the chat to the front: its app and the window the drop was put on, and for T3 Code
+    /// the thread's row in the sidebar.
+    func openChat(_ id: String) {
+        let a = drops.compactMap(\.attachment).first { $0.threadId == id }
+        let t = threads[id]
+        let appName = a?.owner ?? (t?.app == "T3 Code" ? "T3 Code" : nil)
+        let running = NSWorkspace.shared.runningApplications
+        let app = a.flatMap { x in running.first { $0.processIdentifier == x.pid } }
+            ?? appName.flatMap { n in running.first { ($0.localizedName ?? "").hasPrefix(n) } }
+        guard let app else {
+            let alert = NSAlert()
+            alert.messageText = "This chat has no window on this Mac"
+            alert.informativeText = "It may run in a terminal you closed, or as a Remote Control session. Its to-dos are still on the dashboard."
+            NSApp.activate(ignoringOtherApps: true)
+            alert.runModal()
+            return
+        }
+        app.activate(options: [.activateIgnoringOtherApps])
+        let title = t?.title ?? a?.title ?? ""
+        let pid = app.processIdentifier
+        let isT3 = t?.app == "T3 Code" || (app.localizedName ?? "").hasPrefix("T3")
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 0.3) {
+            if isT3 { _ = pressRow(pid: pid, title: title) }
+        }
+    }
+
+    /// Stop watching a chat: its drops come off, it leaves the menu's list, and nothing more is
+    /// said for you there.
+    func detach(_ id: String) {
+        for d in drops where d.attachment?.threadId == id { d.panel.orderOut(nil) }
+        drops.removeAll { $0.attachment?.threadId == id }
+        pinned.removeAll { $0 == id }
+        label.hide()
+        save()
+        rebuildMenu()
+        Task { @MainActor in
+            await Daemon.setSend(id, false)
+            self.poll()
+        }
     }
 
     func openSettings() {
@@ -1005,7 +1082,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             thread: threads[a.threadId], fallback: a.title, up: daemonUp,
             subagents: (threads[a.threadId]?.subagents ?? []).compactMap { threads[$0] },
             open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
-            detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } },
+            detach: { [weak self] in pop.close(); self?.detach(a.threadId) },
+            openChat: { [weak self] in pop.close(); self?.openChat(a.threadId) },
             ask: ask
         ))
         popover = pop
@@ -1030,7 +1108,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 }
             }
         }
-        let detach = MenuAction { [weak self] in self?.remove(d) }
+        let detach = MenuAction { [weak self] in self?.detach(a.threadId) }
+        let openIt = MenuAction { [weak self] in self?.openChat(a.threadId) }
         let sending = threads[a.threadId]?.send ?? false
         let send = MenuAction { [weak self] in
             Task { @MainActor in
@@ -1038,7 +1117,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.poll()
             }
         }
-        for (title, act, on) in [("Change thread…", change, false), ("Speak for me in this chat", send, sending), ("Detach", detach, false)] {
+        for (title, act, on) in [("Open chat", openIt, false), ("Change thread…", change, false), ("Speak for me in this chat", send, sending), ("Detach", detach, false)] {
             let i = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: "")
             i.target = act
             i.representedObject = act
@@ -1175,6 +1254,7 @@ struct Card: View {
     let subagents: [ThreadInfo]
     let open: () -> Void
     let detach: () -> Void
+    var openChat: () -> Void = {}
     /// just attached to a chat already underway: ask about what has no proof yet
     var ask = false
     @State private var marked: [Int64: String] = [:]
@@ -1324,6 +1404,7 @@ struct Card: View {
                     .font(.callout).foregroundColor(.secondary)
             }
             HStack {
+                Button("Open chat", action: openChat)
                 Button("Open in Mimetic", action: open)
                 Spacer()
                 Button("Detach", action: detach)

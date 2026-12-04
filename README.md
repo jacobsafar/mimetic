@@ -35,7 +35,7 @@ Settings > Privacy & Security and click Open Anyway.
    a liquid-metal drop: drag it onto a chat (a T3 Code thread in the sidebar, Claude Code in a
    terminal, Codex). Mimetic works out which thread it is, or asks with a short list when it
    can't tell. The drop then docks in the tray beside the others and takes the thread's color
-   (macOS can't put it inside another app's window, and one chasing a chat row lags). Hover for its name, click for its to-dos, right-click to change or detach it, and press
+   (macOS can't put it inside another app's window, and one chasing a chat row lags). Hover for its name, click for its to-dos, right-click to open its chat, change or detach it (the dashboard has Open chat and Detach too), and press
    ⌥⌘M to see every drop's name.
 2. **Allow Accessibility** (System Settings > Privacy & Security > Accessibility) so drops can read
    the chat they land on. Then quit and reopen Mimetic once.
