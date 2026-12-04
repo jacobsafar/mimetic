@@ -30,6 +30,10 @@ pub struct Engine {
     pub t3: HashMap<String, crate::t3::T3Thread>,
     /// sub-agents already read again once (see `catch_up`)
     reread: HashSet<String>,
+    /// the last answer to /api/state per (days, all), with what it was built from (see `state_key`)
+    pub state_cache: HashMap<(i64, bool), (StateKey, Instant, Value)>,
+    /// bumped whenever T3 Code's titles are reloaded
+    pub t3_gen: u64,
     /// what the agent did right after a message of yours, by (transcript, line); kept once the
     /// next message of yours closes it
     replies: HashMap<(String, u64), Vec<Seen>>,
@@ -41,6 +45,9 @@ pub struct Engine {
 const REPLY_CAP: usize = 12;
 
 pub const SEEN_CAP: usize = 300;
+
+/// What an answer to /api/state depends on: ledger writes, events seen, T3 titles.
+pub type StateKey = (u64, u64, u64);
 
 /// Marks a chat Jev has read from the start.
 const JEV_READ: &str = "jev_read";
@@ -178,6 +185,8 @@ impl Engine {
             t3: HashMap::new(),
             reread: HashSet::new(),
             replies: HashMap::new(),
+            state_cache: HashMap::new(),
+            t3_gen: 0,
             shown: HashMap::new(),
         }
     }
@@ -560,6 +569,11 @@ impl Engine {
             .iter()
             .find(|(_, t)| t.thread_id == parent)
             .map(|(sid, _)| sid.clone())
+    }
+
+    /// What the dashboard's state was built from; the same key means the same answer.
+    pub fn state_key(&self) -> StateKey {
+        (self.ledger.changes(), self.stats.events, self.t3_gen)
     }
 
     /// The chats you attached a drop to, plus every sub-agent they started.

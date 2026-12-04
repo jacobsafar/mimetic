@@ -1121,3 +1121,19 @@ fn each_threads_todos_are_found_without_reading_every_row() {
         assert!(plan.contains("USING INDEX"), "{sql}: {plan}");
     }
 }
+
+#[tokio::test]
+async fn the_dashboard_state_is_rebuilt_only_when_something_changed() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let k = e.state_key();
+    // looking doesn't change anything
+    mimetic::view::state(&e, 30, true).unwrap();
+    assert_eq!(e.state_key(), k);
+    // marking a to-do does
+    let id = e.ledger.threads().unwrap()[0].todos[0].id;
+    e.ledger.mark_by_you(id, true).unwrap();
+    assert_ne!(e.state_key(), k);
+}

@@ -158,7 +158,7 @@ impl Ledger {
     /// real path's, so nothing is read or counted twice.
     fn one_path_per_file(&self) -> Result<usize> {
         let paths: Vec<String> = {
-            let mut st = self.db.prepare(
+            let mut st = self.db.prepare_cached(
                 "SELECT path FROM prompts UNION SELECT path FROM offsets \
                  UNION SELECT transcript FROM threads WHERE transcript IS NOT NULL",
             )?;
@@ -197,6 +197,11 @@ impl Ledger {
         }
         tx.commit()?;
         Ok(n)
+    }
+
+    /// Rows changed since the ledger was opened: when this hasn't moved, nothing on disk has.
+    pub fn changes(&self) -> u64 {
+        self.db.total_changes()
     }
 
     /// Name the thread after the first message in it, once. `origin` is "you" or "agent".
@@ -266,7 +271,7 @@ impl Ledger {
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
-            let mut st = self.db.prepare(
+            let mut st = self.db.prepare_cached(
                 "SELECT t.id, p.text, t.text, t.status, t.evidence FROM todos t LEFT JOIN prompts p ON p.id=t.prompt_id",
             )?;
             st.query_map([], |r| {
@@ -315,7 +320,7 @@ impl Ledger {
             // versions 2 and 3 judged proof too loosely or too harshly. Threads you watch are judged again
             // from their transcripts: clear their proof and their read position.
             let watched: Vec<(String, Option<String>)> = {
-                let mut st = tx.prepare("SELECT w.thread_id, t.transcript FROM watched w LEFT JOIN threads t ON t.id=w.thread_id")?;
+                let mut st = tx.prepare_cached("SELECT w.thread_id, t.transcript FROM watched w LEFT JOIN threads t ON t.id=w.thread_id")?;
                 st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                     .collect::<Result<_, _>>()?
             };
@@ -346,7 +351,9 @@ impl Ledger {
             return Ok(0);
         }
         let rows: Vec<(i64, String, String)> = {
-            let mut st = self.db.prepare("SELECT id, text, evidence FROM todos")?;
+            let mut st = self
+                .db
+                .prepare_cached("SELECT id, text, evidence FROM todos")?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<Result<_, _>>()?
         };
@@ -372,7 +379,7 @@ impl Ledger {
     }
 
     pub fn todos(&self, thread: &str) -> Result<Vec<Todo>> {
-        let mut st = self.db.prepare(
+        let mut st = self.db.prepare_cached(
             "SELECT t.id, t.thread_id, t.text, t.status, t.evidence, p.text, t.plain FROM todos t \
              LEFT JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1 ORDER BY t.id",
         )?;
@@ -396,7 +403,7 @@ impl Ledger {
     /// Where in the transcript each of a thread's to-dos was asked, and the message it came from:
     /// (to-do, path, line, message).
     pub fn asked_at(&self, thread: &str) -> Result<Vec<(i64, String, u64, String)>> {
-        let mut st = self.db.prepare(
+        let mut st = self.db.prepare_cached(
             "SELECT t.id, p.path, p.line, p.text FROM todos t JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1",
         )?;
         let rows = st.query_map([thread], |r| {
@@ -543,7 +550,7 @@ impl Ledger {
     }
 
     pub fn threads(&self) -> Result<Vec<Thread>> {
-        let mut st = self.db.prepare(
+        let mut st = self.db.prepare_cached(
             "SELECT id, harness, cwd, transcript, state, last_event_at, title, origin FROM threads ORDER BY last_event_at DESC",
         )?;
         type Row = (
@@ -603,7 +610,7 @@ impl Ledger {
     }
 
     pub fn watched(&self) -> Result<std::collections::HashSet<String>> {
-        let mut st = self.db.prepare("SELECT thread_id FROM watched")?;
+        let mut st = self.db.prepare_cached("SELECT thread_id FROM watched")?;
         let rows = st.query_map([], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -612,7 +619,7 @@ impl Ledger {
     pub fn prompts(&self, thread: &str) -> Result<Vec<String>> {
         let mut st = self
             .db
-            .prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
+            .prepare_cached("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
         let rows = st.query_map([thread], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
@@ -660,7 +667,7 @@ impl Ledger {
             Option<i64>,
         )>,
     > {
-        let mut st = self.db.prepare(
+        let mut st = self.db.prepare_cached(
             "SELECT thread_id, at, line, kind, text, verdict, todo FROM seen ORDER BY id",
         )?;
         let rows = st.query_map([], |r| {
@@ -678,9 +685,9 @@ impl Ledger {
     }
 
     pub fn verdicts(&self, thread: &str) -> Result<Vec<Verdict>> {
-        let mut st = self
-            .db
-            .prepare("SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id")?;
+        let mut st = self.db.prepare_cached(
+            "SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id",
+        )?;
         let rows = st.query_map([thread], |r| {
             Ok(Verdict {
                 at: r.get(0)?,
