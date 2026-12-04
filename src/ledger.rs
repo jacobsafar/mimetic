@@ -21,6 +21,18 @@ pub struct Todo {
     pub evidence: Vec<Evidence>,
 }
 
+impl Todo {
+    /// You marked it done or not done yourself; nothing automatic changes it after that.
+    pub fn by_you(&self) -> bool {
+        self.evidence
+            .last()
+            .is_some_and(|e| e.note.starts_with(YOU))
+    }
+}
+
+/// How a mark you made by hand is recorded.
+pub const YOU: &str = "you: ";
+
 #[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
 pub struct Evidence {
     pub note: String,
@@ -269,6 +281,34 @@ impl Ledger {
             params![todo, status, serde_json::to_string(ev)?],
         )?;
         Ok(())
+    }
+
+    /// Mark a to-do done (or not done) by hand. Returns the thread it belongs to.
+    pub fn mark_by_you(&self, todo: i64, done: bool) -> Result<String> {
+        let (thread, cur): (String, String) = self.db.query_row(
+            "SELECT thread_id, evidence FROM todos WHERE id=?1",
+            [todo],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        // keep the agent's proof or claims, minus earlier hand marks, and add this one
+        let mut list: Vec<Evidence> = serde_json::from_str(&cur).unwrap_or_default();
+        list.retain(|e| !e.note.starts_with(YOU));
+        list.push(Evidence {
+            note: format!(
+                "{YOU}{}",
+                if done {
+                    "marked it done"
+                } else {
+                    "marked it not done"
+                }
+            ),
+            at: crate::model::Pointer {
+                path: String::new(),
+                line: 0,
+            },
+        });
+        self.set_todo(todo, if done { "done" } else { "open" }, &list)?;
+        Ok(thread)
     }
 
     pub fn transcript(&self, thread: &str) -> Result<Option<String>> {

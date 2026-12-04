@@ -195,7 +195,13 @@ impl Engine {
                     }
                     _ => String::new(),
                 };
-                let todos = self.ledger.todos(&tid)?;
+                // what you marked by hand stays as you left it
+                let todos: Vec<_> = self
+                    .ledger
+                    .todos(&tid)?
+                    .into_iter()
+                    .filter(|t| !t.by_you())
+                    .collect();
                 let j = self.judge.judge(ev, &ctx, &todos).await;
                 let mut verdict = match j.keep {
                     Keep::Drop => {
@@ -338,17 +344,20 @@ impl Engine {
         let mut p = String::from(REVIEW_PROMPT);
         p.push_str("\nTO-DOS\n");
         for (i, t) in todos.iter().enumerate() {
-            let ev = t
-                .evidence
-                .last()
-                .map(|e| {
-                    format!(
-                        " (guessed from L{}: {})",
-                        e.at.line,
-                        crate::model::clip(&e.note, 100)
-                    )
-                })
-                .unwrap_or_default();
+            let ev = if t.by_you() {
+                " (the person set this by hand; keep it)".to_string()
+            } else {
+                t.evidence
+                    .last()
+                    .map(|e| {
+                        format!(
+                            " (guessed from L{}: {})",
+                            e.at.line,
+                            crate::model::clip(&e.note, 100)
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
         }
         p.push_str("\nWHAT HAPPENED (oldest first; earlier lines are not shown)\n");
@@ -399,7 +408,7 @@ impl Engine {
             let Some(&id) = ids.get(n as usize - 1) else {
                 continue;
             };
-            let Some(t) = todos.iter().find(|t| t.id == id) else {
+            let Some(t) = todos.iter().find(|t| t.id == id && !t.by_you()) else {
                 continue;
             };
             let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
@@ -414,7 +423,9 @@ impl Engine {
                     "done"
                 }
                 "done" | "claimed" if cited.is_some() => "claimed",
-                "done" | "claimed" => t.status.as_str(),
+                // proof from before the lines shown: keep what was proven, not what was only claimed
+                "done" if t.status == "done" => "done",
+                "done" | "claimed" => "open",
                 "open" => "open",
                 _ => continue,
             };
@@ -614,6 +625,6 @@ Current statuses were guessed by matching words and are often wrong. Decide each
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
 - open: not done, not mentioned, or the agent said it did not happen.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
-Cite a line only if it is about that to-do, not just similar words. If a to-do was marked done from a line no longer shown and nothing contradicts it, keep it done with no line.
+Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
 Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]
 ";

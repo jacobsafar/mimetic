@@ -52,6 +52,15 @@ enum Daemon {
         _ = try? await session.data(for: req)
     }
 
+    static func setTodo(_ id: Int64, done: Bool) async {
+        guard let u = URL(string: "\(base)/api/todo") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "done": done])
+        _ = try? await session.data(for: req)
+    }
+
     static func providers() async -> [String: ProviderStatus] {
         guard let u = URL(string: "\(base)/api/providers") else { return [:] }
         var req = URLRequest(url: u)
@@ -509,6 +518,24 @@ func rowAt(pid: pid_t, _ p: CGPoint) -> (AXUIElement, String)? {
     return nil
 }
 
+/// Roles and sizes from the element under a point up to its window, to see why no row was found.
+func axChain(pid: pid_t, _ p: CGPoint) -> String {
+    let app = AXUIElementCreateApplication(pid)
+    var hit: AXUIElement?
+    let err = AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit)
+    guard err == .success, var cur = hit else { return "hit test failed (\(err.rawValue))" }
+    var parts: [String] = []
+    for _ in 0..<14 {
+        let role = axText(cur, kAXRoleAttribute) ?? "?"
+        let f = axFrame(cur).map { "\(Int($0.width))×\(Int($0.height))" } ?? "-"
+        parts.append("\(role) \(f)")
+        if role == kAXWindowRole { break }
+        guard let parent = ax(cur, kAXParentAttribute) else { break }
+        cur = parent as! AXUIElement
+    }
+    return parts.joined(separator: " < ")
+}
+
 /// The scrolling list a row lives in; when the row's middle leaves it, the row is out of sight.
 func clipOf(_ el: AXUIElement) -> AXUIElement? {
     var cur = el
@@ -915,12 +942,36 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.anchorText = nil
         a.ax = nil
         a.ay = nil
-        guard AXIsProcessTrusted(), let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else { return }
+        guard AXIsProcessTrusted() else { pinNote = "Accessibility is off, so the drop is pinned to the window"; writeStatus(); return }
+        // the row under the drop, or else the row that shows this thread's title
+        var found = rowAt(pid: pid, p)
+        if found == nil, let row = findRow(pid: pid, text: a.title) { found = (row, a.title) }
+        guard let (row, text) = found, let f = axFrame(row) else {
+            pinNote = "No chat row found under the drop: " + axChain(pid: pid, p)
+            writeStatus()
+            return
+        }
         d.anchor = row
         d.clip = clipOf(row)
         a.anchorText = text
-        a.ax = p.x - f.minX
-        a.ay = p.y - f.minY
+        // keep the drop on the row; if it was dropped off to the side, put it at the row's right end
+        let inside = f.insetBy(dx: -4, dy: -4).contains(p)
+        a.ax = inside ? p.x - f.minX : f.width - 14
+        a.ay = inside ? p.y - f.minY : f.height / 2
+        pinNote = "Pinned to the row \"\(text)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)))"
+        writeStatus()
+    }
+
+    /// What the app knows about itself, for troubleshooting: ~/Library/Application Support/mimetic/app-status.json
+    var pinNote = ""
+    func writeStatus() {
+        let list: [[String: Any]] = drops.filter { !$0.dispenser }.map { d in
+            ["title": d.attachment?.title ?? "", "pinned_to_row": d.attachment?.anchorText != nil, "row": d.attachment?.anchorText ?? "", "following_now": d.anchor != nil]
+        }
+        let o: [String: Any] = ["accessibility": AXIsProcessTrusted(), "last_pin": pinNote, "drops": list, "at": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: savePath.deletingLastPathComponent().appendingPathComponent("app-status.json"))
+        }
     }
 
     func attach(_ d: Drop, _ id: String, _ title: String, _ w: Win, _ p: CGPoint) {
@@ -1019,6 +1070,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
             var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
             // on a chat row: follow the row, and hide while it's scrolled out of sight
+            // drops saved before rows were tracked: look for the row by the thread's title once
+            if a.anchorText == nil, AXIsProcessTrusted(), Date().timeIntervalSince(d.lastFind) > 5 {
+                d.lastFind = Date()
+                if let row = findRow(pid: a.pid, text: a.title), let f = axFrame(row) {
+                    var b = a
+                    b.anchorText = a.title
+                    b.ax = f.width - 14
+                    b.ay = f.height / 2
+                    d.attachment = b
+                    d.anchor = row
+                    d.clip = clipOf(row)
+                    save()
+                    continue
+                }
+            }
             if a.anchorText != nil, AXIsProcessTrusted() {
                 if d.anchor == nil, Date().timeIntervalSince(d.lastFind) > 1.5 {
                     d.lastFind = Date()
@@ -1093,6 +1159,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ids = list.map(\.threadId)
         Task { await Daemon.setWatched(ids) }
         if let data = try? JSONEncoder().encode(list) { try? data.write(to: savePath) }
+        writeStatus()
     }
 
     /// Window numbers change when an app restarts, so a saved drop goes back on that app's
@@ -1124,6 +1191,30 @@ struct Card: View {
     let up: Bool
     let open: () -> Void
     let detach: () -> Void
+    @State private var marked: [Int64: String] = [:]
+    @State private var showDone = false
+
+    func status(_ x: Todo) -> String { marked[x.id] ?? x.status }
+
+    /// One to-do; its circle marks it done or not done (you decide, and Mimetic keeps it).
+    func row(_ x: Todo) -> some View {
+        let st = status(x)
+        return HStack(alignment: .top, spacing: 7) {
+            Button {
+                let done = st != "done"
+                marked[x.id] = done ? "done" : "open"
+                Task { await Daemon.setTodo(x.id, done: done) }
+            } label: {
+                Image(systemName: st == "done" ? "checkmark.circle.fill" : st == "claimed" ? "circle.dashed" : "circle")
+                    .foregroundColor(st == "done" ? .green : st == "claimed" ? .blue : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(st == "done" ? "Mark not done" : "Mark done")
+            Text(x.text).font(.callout).foregroundColor(st == "done" ? .secondary : .primary)
+                .strikethrough(st == "done")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1133,15 +1224,20 @@ struct Card: View {
                 if t.todos.isEmpty {
                     Text("No to-dos from your words yet.").font(.callout).foregroundColor(.secondary)
                 } else {
-                    Text("TO-DOS · \(t.done) OF \(t.todos.count) DONE").font(.caption2).foregroundColor(.secondary)
-                    ForEach(Array(t.todos.prefix(8)), id: \.id) { x in
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: x.status == "done" ? "checkmark.circle.fill" : x.status == "claimed" ? "circle.dashed" : "circle")
-                                .foregroundColor(x.status == "done" ? .green : x.status == "claimed" ? .blue : .secondary)
-                            Text(x.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    let open = t.todos.filter { status($0) != "done" }
+                    let done = t.todos.filter { status($0) == "done" }
+                    Text("TO-DOS · \(done.count) OF \(t.todos.count) DONE · CLICK A CIRCLE TO MARK IT").font(.caption2).foregroundColor(.secondary)
+                    ForEach(Array(open.prefix(10)), id: \.id) { x in row(x) }
+                    if open.count > 10 { Text("and \(open.count - 10) more").font(.caption).foregroundColor(.secondary) }
+                    if !done.isEmpty {
+                        DisclosureGroup("Done · \(done.count)", isExpanded: $showDone) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(done, id: \.id) { x in row(x) }
+                            }
+                            .padding(.top, 4)
                         }
+                        .font(.callout)
                     }
-                    if t.todos.count > 8 { Text("and \(t.todos.count - 8) more").font(.caption).foregroundColor(.secondary) }
                 }
                 if let draft = t.draft, t.state != "done" {
                     Text("WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)

@@ -406,7 +406,7 @@ async fn the_judges_answer_replaces_the_guesswork() {
         "{prompt}"
     );
     let n = ids.len();
-    // 1: done on the passing test run (line 6); 2: claimed with a made-up line stays as it was;
+    // 1: done on the passing test run (line 6); 2: "done" citing a line it never saw;
     // last: not a to-do at all
     let answer = format!(
         "Sure:\n```json\n[{{\"id\":1,\"status\":\"done\",\"line\":6,\"why\":\"tests passed\"}},{{\"id\":2,\"status\":\"done\",\"line\":999}},{{\"id\":{n},\"status\":\"not_a_todo\"}}]\n```"
@@ -422,7 +422,11 @@ async fn the_judges_answer_replaces_the_guesswork() {
         "{:?}",
         after[0].evidence
     );
-    assert_eq!(after[1].status, before[1].status);
+    // a claim the judge cites from a line it was never shown is not kept
+    assert_eq!(
+        (before[1].status.as_str(), after[1].status.as_str()),
+        ("claimed", "open")
+    );
     assert_eq!(after[n - 1].status, "dropped");
     let v = mimetic::view::state(&e, 7, true).unwrap();
     let shown = serde_json::to_value(&v).unwrap()["threads"][0]["todos"]
@@ -430,4 +434,34 @@ async fn the_judges_answer_replaces_the_guesswork() {
         .unwrap()
         .len();
     assert_eq!(shown, n - 1);
+}
+
+#[tokio::test]
+async fn what_you_mark_by_hand_stays() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let id = e.ledger.threads().unwrap()[0].id.clone();
+    let todos = e.ledger.todos(&id).unwrap();
+    let open = todos.iter().find(|t| t.status == "open").unwrap().id;
+    let done = todos.iter().find(|t| t.status == "done").unwrap().id;
+    e.ledger.mark_by_you(open, true).unwrap();
+    e.ledger.mark_by_you(done, false).unwrap();
+    // the judge says otherwise; your marks win
+    let (_, ids) = e.review_prompt(&id).unwrap().unwrap();
+    let n = |x: i64| ids.iter().position(|i| *i == x).unwrap() + 1;
+    let answer = format!(
+        "[{{\"id\":{},\"status\":\"open\"}},{{\"id\":{},\"status\":\"done\",\"line\":6}}]",
+        n(open),
+        n(done)
+    );
+    e.apply_review(&id, &ids, &answer, "claude").unwrap();
+    let after = e.ledger.todos(&id).unwrap();
+    let st = |x: i64| after.iter().find(|t| t.id == x).unwrap().status.clone();
+    assert_eq!(
+        (st(open), st(done)),
+        ("done".to_string(), "open".to_string())
+    );
+    assert!(after.iter().find(|t| t.id == open).unwrap().by_you());
 }

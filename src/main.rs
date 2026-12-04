@@ -146,6 +146,7 @@ async fn daemon(watch: bool) -> Result<()> {
             get(|| async { Json(mimetic::judge_cli::status().await) }),
         )
         .route("/api/review", post(api_review))
+        .route("/api/todo", post(api_todo))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -278,6 +279,32 @@ async fn backfill(shared: Shared) {
 /// Refresh T3 Code's thread titles every 30 s. The read happens off the lock; T3's database is
 /// large and busy, so it's opened read-only and only the small title query runs.
 #[derive(serde::Deserialize)]
+struct TodoReq {
+    id: i64,
+    done: bool,
+}
+
+/// You mark a to-do done (or not done). Mimetic's only write is to its own ledger.
+async fn api_todo(State(s): State<Shared>, Json(r): Json<TodoReq>) -> Json<Value> {
+    let e = s.lock().await;
+    match e.ledger.mark_by_you(r.id, r.done) {
+        Ok(thread) => {
+            let _ = e.ledger.verdict(
+                &thread,
+                "you_marked",
+                &format!(
+                    "to-do {} {}",
+                    r.id,
+                    if r.done { "done" } else { "not done" }
+                ),
+            );
+            Json(json!({"ok": true}))
+        }
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct ReviewReq {
     id: String,
 }
@@ -301,6 +328,12 @@ async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result
         return Ok(0);
     };
     let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+    // the last question and answer per chat, to see why the judge decided what it did
+    let dir = mimetic::judge_cli::workdir();
+    let _ = std::fs::write(
+        dir.join(format!("last-review-{}.txt", short(id))),
+        format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
+    );
     s.lock().await.apply_review(id, &ids, &answer, p.name())
 }
 
