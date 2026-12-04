@@ -14,6 +14,22 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  privacy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: No personal emails, home folders or names in the files
+        run: scripts/privacy-check.sh
+      - name: No personal emails on this PR's commits
+        if: github.event_name == 'pull_request'
+        run: scripts/privacy-check.sh --commits ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+      - name: No secrets (gitleaks)
+        uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
   rust:
     runs-on: ubuntu-latest
     steps:
