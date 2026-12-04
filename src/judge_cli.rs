@@ -2,6 +2,7 @@
 //! use. Mimetic never sees a password, key or token. It runs `claude -p` or `codex exec` and
 //! those tools use their own sign-in (`claude auth login`, `codex login`).
 
+use crate::providers::Account;
 use anyhow::{Context, Result, bail};
 use serde_json::{Value, json};
 use std::path::PathBuf;
@@ -9,21 +10,37 @@ use std::process::Stdio;
 use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Provider {
     Claude,
     Codex,
 }
 
-impl Provider {
-    /// MIMETIC_JUDGE=claude|codex; anything else (or nothing) means off.
-    pub fn from_env() -> Option<Self> {
-        match std::env::var("MIMETIC_JUDGE").ok()?.to_lowercase().as_str() {
-            "claude" => Some(Provider::Claude),
-            "codex" => Some(Provider::Codex),
-            _ => None,
-        }
+/// Whether the judge is on: MIMETIC_JUDGE=on (or claude or codex, which put that kind of account
+/// first). Off, or unset, means word matching only.
+pub fn judge_on() -> Option<Option<Provider>> {
+    match std::env::var("MIMETIC_JUDGE").ok()?.to_lowercase().as_str() {
+        "on" | "yes" | "1" => Some(None),
+        "claude" => Some(Some(Provider::Claude)),
+        "codex" => Some(Some(Provider::Codex)),
+        _ => None,
     }
+}
+
+/// The accounts the judge tries, in order: turned on, with the preferred kind first.
+pub fn judges(accounts: &[Account]) -> Vec<Account> {
+    let Some(first) = judge_on() else {
+        return vec![];
+    };
+    let mut on: Vec<Account> = accounts.iter().filter(|a| a.enabled).cloned().collect();
+    if let Some(p) = first {
+        on.sort_by_key(|a| a.driver != p);
+    }
+    on
+}
+
+impl Provider {
     pub fn name(self) -> &'static str {
         match self {
             Provider::Claude => "claude",
@@ -73,50 +90,84 @@ pub fn find_bin(name: &str) -> Option<PathBuf> {
     p.is_file().then_some(p)
 }
 
-/// Installed and signed in, for each provider. Fed to the app's Settings.
+/// Installed and signed in, for each of your accounts. Fed to the app's Settings.
 pub async fn status() -> Value {
-    let mut out = serde_json::Map::new();
-    for (p, args) in [
-        (Provider::Claude, vec!["auth", "status"]),
-        (Provider::Codex, vec!["login", "status"]),
-    ] {
-        let bin = find_bin(p.bin());
+    let accounts = crate::providers::load();
+    let mut list = Vec::new();
+    for a in &accounts {
+        let bin = find_bin(a.driver.bin());
+        let args: &[&str] = match a.driver {
+            Provider::Claude => &["auth", "status"],
+            Provider::Codex => &["login", "status"],
+        };
         let signed_in = match &bin {
-            Some(b) => Command::new(b)
-                .args(&args)
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status()
-                .await
-                .is_ok_and(|s| s.success()),
+            Some(b) => {
+                let mut c = Command::new(b);
+                c.args(args)
+                    .stdin(Stdio::null())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null());
+                if let Some((k, v)) = a.env() {
+                    c.env(k, v);
+                }
+                c.status().await.is_ok_and(|s| s.success())
+            }
             None => false,
         };
-        out.insert(
-            p.name().into(),
-            json!({
-                "installed": bin.is_some(),
-                "signed_in": signed_in,
-                "path": bin.map(|b| b.to_string_lossy().to_string()),
-                "login": match p { Provider::Claude => "claude auth login", Provider::Codex => "codex login" },
-            }),
-        );
+        let mut v = serde_json::to_value(a).unwrap_or_default();
+        if let Some(o) = v.as_object_mut() {
+            o.insert("installed".into(), json!(bin.is_some()));
+            o.insert("signed_in".into(), json!(signed_in));
+            o.insert(
+                "path".into(),
+                json!(bin.map(|b| b.to_string_lossy().to_string())),
+            );
+            o.insert(
+                "login".into(),
+                json!(match a.driver {
+                    Provider::Claude => "claude auth login",
+                    Provider::Codex => "codex login",
+                }),
+            );
+        }
+        list.push(v);
     }
-    out.insert(
-        "judge".into(),
-        json!(Provider::from_env().map(Provider::name)),
-    );
-    Value::Object(out)
+    json!({
+        "accounts": list,
+        "judge": judge_on().is_some(),
+        "t3": crate::providers::t3_settings().is_file(),
+    })
+}
+
+/// Ask your accounts in turn until one answers (one may be signed out or out of usage).
+/// Returns the answer and which kind of account gave it ("claude" or "codex").
+pub async fn ask_any(accounts: &[Account], prompt: &str) -> Result<(String, &'static str)> {
+    let mut errors = Vec::new();
+    for a in accounts {
+        match ask(a, prompt).await {
+            Ok(answer) => return Ok((answer, a.driver.name())),
+            Err(e) => errors.push(format!("{}: {e:#}", a.name)),
+        }
+    }
+    if errors.is_empty() {
+        bail!("no account is turned on for the judge");
+    }
+    bail!("{}", errors.join("; "))
 }
 
 /// One question, one answer, no tools. The prompt goes in on stdin.
-pub async fn ask(p: Provider, prompt: &str) -> Result<String> {
+pub async fn ask(a: &Account, prompt: &str) -> Result<String> {
+    let p = a.driver;
     let bin = find_bin(p.bin()).with_context(|| format!("{} isn't installed", p.name()))?;
     let dir = workdir();
     std::fs::create_dir_all(&dir)?;
     let model = std::env::var("MIMETIC_JUDGE_MODEL").ok();
     let mut cmd = Command::new(&bin);
     cmd.current_dir(&dir);
+    // this account's own sign-in
+    if let Some((k, v)) = a.env() {
+        cmd.env(k, v);
+    }
     let last = dir.join("last-answer.txt");
     match p {
         Provider::Claude => {

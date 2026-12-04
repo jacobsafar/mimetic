@@ -35,9 +35,12 @@ Settings > Privacy & Security and click Open Anyway.
    ⌥⌘M to see every drop's name.
 2. **Allow Accessibility** (System Settings > Privacy & Security > Accessibility) so drops can read
    the chat they land on. Then quit and reopen Mimetic once.
-3. **Turn on the AI judge** in Settings. Like T3 Code, Mimetic uses the Claude Code or Codex you're
-   already signed in to (`claude auth login`, `codex login`); it never asks for a password, key or
-   token. Without it, Mimetic matches words, which is often wrong.
+3. **Connect your accounts and turn on the AI judge** in Settings. Like T3 Code, Mimetic uses the
+   Claude Code or Codex you're already signed in to (`claude auth login`, `codex login`); it never
+   asks for a password, key or token. Connect as many accounts as you like, each in its own folder
+   (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), or click **Import from T3 Code** to bring over T3 Code's. Mimetic
+   reads the chats in each one, and the judge asks them in order, moving on when one is signed out
+   or out of usage. Without the judge, Mimetic matches words, which is often wrong.
 4. **Open the dashboard** (⌘D in the menu) to see each watched chat: its to-dos, the proof behind
    each checked item, what Mimetic would say as you, and what it saw.
 
@@ -100,7 +103,8 @@ mimetic reset --yes      # clear the ledger
 
 | Setting | What it does |
 |---|---|
-| `MIMETIC_JUDGE=claude\|codex` | The AI judge, through that CLI's own sign-in (the app sets this) |
+| `MIMETIC_JUDGE=on\|claude\|codex` | The AI judge, through your accounts' own sign-in (the app sets this); a driver name asks those accounts first |
+| `MIMETIC_PROVIDERS` | Your accounts list (default `~/Library/Application Support/mimetic/providers.json`) |
 | `MIMETIC_JUDGE_MODEL` | Model for the judge (default `sonnet` for Claude) |
 | `ANTHROPIC_API_KEY` | Optional: Claude extracts to-dos instead of the rules |
 | `TYPESAFE_API_KEY` | Optional: Jev decides for every event in the chats you attach a drop to |

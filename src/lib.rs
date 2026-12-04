@@ -5,6 +5,7 @@ pub mod hooks;
 pub mod judge_cli;
 pub mod ledger;
 pub mod model;
+pub mod providers;
 pub mod t3;
 pub mod transcript;
 pub mod triage;
