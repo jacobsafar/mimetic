@@ -145,6 +145,17 @@ pub struct Nudge {
     pub thread: String,
     pub remaining: Vec<String>,
     pub draft: String,
+    /// true when you let Mimetic send it: the Stop hook hands it to the agent as your message
+    pub send: bool,
+}
+
+impl Nudge {
+    /// What the Stop hook prints so Claude Code or Codex keeps going with the nudge as its next
+    /// instruction. None when the nudge is only a draft.
+    pub fn hook_reply(&self) -> Option<Value> {
+        self.send
+            .then(|| serde_json::json!({"decision": "block", "reason": self.draft}))
+    }
 }
 
 impl Engine {
@@ -504,6 +515,7 @@ impl Engine {
             thread: thread.to_string(),
             remaining,
             draft,
+            send: false,
         }))
     }
 
@@ -1017,7 +1029,22 @@ impl Engine {
             self.ingest_file(harness, p).await?;
         }
         if event == "Stop" && !sid.is_empty() {
-            return self.on_stop(&sid);
+            let Some(mut n) = self.on_stop(&sid)? else {
+                return Ok(None);
+            };
+            // sent only into a chat with a drop on it and sending switched on, and never right
+            // after a nudge (the agent stopping again is its answer; you take it from there)
+            let again = payload
+                .get("stop_hook_active")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            n.send = !again
+                && self.ledger.watched()?.contains(&sid)
+                && self.ledger.sending()?.contains(&sid);
+            if n.send {
+                self.ledger.verdict(&sid, "nudged", &n.draft)?;
+            }
+            return Ok(Some(n));
         }
         Ok(None)
     }

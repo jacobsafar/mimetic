@@ -34,6 +34,8 @@ struct ThreadInfo: Decodable {
     let id: String; let title: String; let app: String; let state: String; let why: String
     let todos: [Todo]; let done: Int; let draft: String?
     let subagents: [String]?
+    /// you let Mimetic send its nudge into this chat
+    let send: Bool?
 }
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
@@ -71,6 +73,16 @@ enum Daemon {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
+        _ = try? await session.data(for: req)
+    }
+
+    /// Let Mimetic send its nudge into this chat when the agent stops early, or stop it.
+    static func setSend(_ id: String, _ on: Bool) async {
+        guard let u = URL(string: "\(base)/api/send") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "on": on])
         _ = try? await session.data(for: req)
     }
 
@@ -1132,10 +1144,21 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             }
         }
         let detach = MenuAction { [weak self] in self?.remove(d) }
-        for (title, a) in [("Change thread…", change), ("Detach", detach)] {
+        let sending = threads[a.threadId]?.send ?? false
+        let send = MenuAction { [weak self] in
+            Task { @MainActor in
+                await Daemon.setSend(a.threadId, !sending)
+                self?.poll()
+            }
+        }
+        for (title, act, on) in [("Change thread…", change, false), ("Send nudges into this chat", send, sending), ("Detach", detach, false)] {
             let i = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: "")
-            i.target = a
-            i.representedObject = a
+            i.target = act
+            i.representedObject = act
+            i.state = on ? .on : .off
+            if act === send {
+                i.toolTip = "When the agent stops with to-dos still open, Mimetic sends its nudge as your next message (Claude Code and Codex, through their Stop hook). Off until you turn it on."
+            }
             m.addItem(i)
         }
         NSMenu.popUpContextMenu(m, with: e, for: d.view)

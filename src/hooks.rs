@@ -29,16 +29,47 @@ pub struct Plan {
 }
 
 pub fn plan(home: &Path, exe: &str) -> Result<Vec<Plan>> {
-    let claude = home.join(".claude/settings.json");
-    let codex = std::env::var_os("CODEX_HOME")
+    plan_for(home, exe, &crate::providers::load())
+}
+
+/// The default Claude Code and Codex folders, plus each connected account's own folder, once each.
+pub fn plan_for(
+    home: &Path,
+    exe: &str,
+    accounts: &[crate::providers::Account],
+) -> Result<Vec<Plan>> {
+    use crate::judge_cli::Provider;
+    let codex_home = std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
-        .unwrap_or_else(|| home.join(".codex"))
-        .join("hooks.json");
+        .unwrap_or_else(|| home.join(".codex"));
+    let mut files = vec![
+        (home.join(".claude/settings.json"), "claude"),
+        (codex_home.join("hooks.json"), "codex"),
+    ];
+    for a in accounts {
+        if let Some(h) = a.home_dir() {
+            files.push(match a.driver {
+                Provider::Claude => (h.join("settings.json"), "claude"),
+                Provider::Codex => (h.join("hooks.json"), "codex"),
+            });
+        }
+    }
+    let mut seen = std::collections::HashSet::new();
     let mut out = Vec::new();
-    for (path, harness, events) in [
-        (claude, "claude", CLAUDE_EVENTS),
-        (codex, "codex", CODEX_EVENTS),
-    ] {
+    for (path, harness) in files {
+        let real = path
+            .parent()
+            .and_then(|d| std::fs::canonicalize(d).ok())
+            .map(|d| d.join(path.file_name().unwrap_or_default()))
+            .unwrap_or(path.clone());
+        if !seen.insert(real) {
+            continue;
+        }
+        let events = if harness == "claude" {
+            CLAUDE_EVENTS
+        } else {
+            CODEX_EVENTS
+        };
         let before = read_json(&path)?;
         let after = merge(&before, &format!("{exe} hook --harness {harness}"), events);
         out.push(Plan {
@@ -116,6 +147,39 @@ pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn every_connected_account_gets_the_hook_once() {
+        use crate::judge_cli::Provider;
+        use crate::providers::Account;
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        std::fs::create_dir_all(home.join(".claude")).unwrap();
+        std::fs::create_dir_all(home.join(".claude-work")).unwrap();
+        let acct = |id: &str, home: Option<&Path>| Account {
+            id: id.into(),
+            driver: Provider::Claude,
+            name: id.into(),
+            home: home.map(|h| h.to_string_lossy().into_owned()),
+            enabled: true,
+        };
+        let accounts = [
+            acct("default", None),
+            acct("work", Some(&home.join(".claude-work"))),
+            // the default folder again, by its own path: still one plan
+            acct("again", Some(&home.join(".claude"))),
+        ];
+        let plans = plan_for(home, "/Applications/Mimetic.app/mimetic", &accounts).unwrap();
+        let paths: Vec<String> = plans
+            .iter()
+            .map(|p| p.path.strip_prefix(home).unwrap().display().to_string())
+            .filter(|p| !p.contains("codex"))
+            .collect();
+        assert_eq!(
+            paths,
+            [".claude/settings.json", ".claude-work/settings.json"]
+        );
+    }
 
     #[test]
     fn merge_keeps_existing_hooks_and_is_idempotent() {

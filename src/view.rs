@@ -46,6 +46,8 @@ pub struct ThreadView {
     pub parent: Option<String>,
     /// sub-agents this thread started
     pub subagents: Vec<String>,
+    /// you let Mimetic send its nudge into this chat
+    pub send: bool,
 }
 
 /// Threads quiet for longer than `days` are left out. With `all` false, only the threads you
@@ -54,6 +56,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     let now = Utc::now();
     // a chat you attached brings its sub-agents along
     let watched = e.watched_all();
+    let sending = e.ledger.sending()?;
     let mut threads = Vec::new();
     for t in e.ledger.threads()? {
         if !all && !watched.contains(&t.id) {
@@ -76,6 +79,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
         let mut v = view(t, seen, &e.counts, e.t3.get(&tid), last, now);
         v.parent = e.parent_of(&tid);
         v.subagents = e.children(&tid);
+        v.send = sending.contains(&tid) && watched.contains(&tid);
         threads.push(v);
     }
     Ok(State {
@@ -83,7 +87,8 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
             todos: e.extractor.name(),
             judge: crate::judge_cli::judge_on().map(|_| "on"),
             triage: e.judge.name(),
-            read_only: true,
+            // read-only until you let Mimetic send a nudge into a chat
+            read_only: !threads.iter().any(|t: &ThreadView| t.send),
         },
         stats: e.stats.clone(),
         held: e.attention.len(),
@@ -195,6 +200,7 @@ fn view(
         seen,
         parent: None,
         subagents: vec![],
+        send: false,
     }
 }
 
