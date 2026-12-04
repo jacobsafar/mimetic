@@ -11,7 +11,10 @@ or PR you asked for, or the reply that gives the ideas or answer you asked for. 
 on. It makes sure you get what you asked for; it isn't in charge of shipping, so it never adds a
 PR, merge or deploy you didn't ask for.
 
-It is **read-only**: it never types into a chat and never adds anything to an agent's context.
+It is **read-only** unless you say otherwise: it never types into a chat. The one thing you can turn
+on, chat by chat, is letting it send its nudge when the agent stops early (right-click the drop >
+**Send nudges into this chat**). Then Mimetic's Stop hook hands the nudge back to Claude Code or Codex
+as your next message, once, and never twice in a row.
 
 > Mimetic is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or
 > T3 Tools. "Claude Code", "Codex" and "T3 Code" are named only to say which apps it reads.
@@ -70,7 +73,7 @@ and Codex so it hears the moment an agent stops.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
   a copy. The ledger is a SQLite file at `~/Library/Application Support/mimetic/ledger.db`.
-- **It only reads.** Transcripts under `~/.claude/projects` and `~/.codex/sessions`, and T3 Code's
+- **It only reads**, apart from nudges you let it send. Transcripts under `~/.claude/projects` and `~/.codex/sessions`, and T3 Code's
   local database (opened read-only) for thread titles.
 
 Nothing leaves your Mac unless you turn on the judge, which sends the watched chat's to-dos and

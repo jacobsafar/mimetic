@@ -1137,3 +1137,71 @@ async fn the_dashboard_state_is_rebuilt_only_when_something_changed() {
     e.ledger.mark_by_you(id, true).unwrap();
     assert_ne!(e.state_key(), k);
 }
+
+#[tokio::test]
+async fn a_nudge_is_sent_only_into_a_chat_you_switched_sending_on_for() {
+    let stop = |again: bool| {
+        serde_json::json!({
+            "session_id": "5f1c2b7e-claude-sample",
+            "hook_event_name": "Stop",
+            "transcript_path": fixture("claude.jsonl"),
+            "cwd": "/Users/you/acme/web",
+            "stop_hook_active": again
+        })
+    };
+    // read-only by default: drafted, not sent
+    let mut e = engine();
+    let n = e
+        .on_hook(Harness::Claude, &stop(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!n.send, "nothing is sent unless you turn it on");
+
+    // on for this chat: the Stop hook hands the draft to the agent as your next message
+    let mut e = engine();
+    e.ledger
+        .set_watched(&["5f1c2b7e-claude-sample".to_string()])
+        .unwrap();
+    e.ledger
+        .set_sending("5f1c2b7e-claude-sample", true)
+        .unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n.send);
+    let reply = n.hook_reply().unwrap();
+    assert_eq!(reply["decision"], "block");
+    assert_eq!(reply["reason"], n.draft.as_str());
+    let kinds: Vec<String> = e.ledger.threads().unwrap()[0]
+        .verdicts
+        .iter()
+        .map(|v| v.kind.clone())
+        .collect();
+    assert!(kinds.contains(&"nudged".to_string()), "{kinds:?}");
+
+    // never twice in a row: when the agent stops again right after a nudge, it's left alone
+    let mut e = engine();
+    e.ledger
+        .set_watched(&["5f1c2b7e-claude-sample".to_string()])
+        .unwrap();
+    e.ledger
+        .set_sending("5f1c2b7e-claude-sample", true)
+        .unwrap();
+    let n = e.on_hook(Harness::Claude, &stop(true)).await.unwrap();
+    assert!(n.is_none_or(|n| !n.send));
+
+    // a chat you detached stops getting nudges, even with sending left on
+    let mut e = engine();
+    e.ledger
+        .set_sending("5f1c2b7e-claude-sample", true)
+        .unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop(false))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!n.send);
+}

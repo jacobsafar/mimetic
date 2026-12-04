@@ -132,6 +132,8 @@ impl Ledger {
                text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', evidence TEXT NOT NULL DEFAULT '[]');
              CREATE TABLE IF NOT EXISTS offsets(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, lines INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS watched(thread_id TEXT PRIMARY KEY);
+             -- chats you let Mimetic send its nudge into (off unless you turn it on)
+             CREATE TABLE IF NOT EXISTS sending(thread_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS verdicts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT NOT NULL,
                kind TEXT NOT NULL, detail TEXT NOT NULL);
              -- the dashboard and the drops ask for each thread's to-dos every couple of seconds
@@ -607,6 +609,24 @@ impl Ledger {
                 .execute("INSERT OR IGNORE INTO watched(thread_id) VALUES(?1)", [id])?;
         }
         Ok(())
+    }
+
+    /// Let Mimetic send its nudge into this chat, or stop it.
+    pub fn set_sending(&self, id: &str, on: bool) -> Result<()> {
+        if on {
+            self.db
+                .execute("INSERT OR IGNORE INTO sending(thread_id) VALUES(?1)", [id])?;
+        } else {
+            self.db
+                .execute("DELETE FROM sending WHERE thread_id=?1", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn sending(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.db.prepare_cached("SELECT thread_id FROM sending")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn watched(&self) -> Result<std::collections::HashSet<String>> {

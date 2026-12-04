@@ -148,6 +148,7 @@ async fn daemon(watch: bool) -> Result<()> {
         .route("/api/state", get(api_state))
         .route("/api/match", post(api_match))
         .route("/api/watched", post(api_watched))
+        .route("/api/send", post(api_send))
         .route(
             "/api/providers",
             get(|| async { Json(mimetic::judge_cli::status().await) }).post(api_save_providers),
@@ -177,8 +178,9 @@ async fn on_hook(
     let mut e = s.lock().await;
     match e.on_hook(harness, &body).await {
         Ok(Some(n)) => {
-            eprintln!("mimetic: would nudge {}: {}", n.thread, n.draft);
-            Json(json!({"would_nudge": n}))
+            let what = if n.send { "nudged" } else { "would nudge" };
+            eprintln!("mimetic: {what} {}: {}", n.thread, n.draft);
+            Json(json!({"would_nudge": n, "reply": n.hook_reply()}))
         }
         Ok(None) => Json(json!({})),
         Err(err) => {
@@ -241,6 +243,21 @@ async fn api_watched(State(s): State<Shared>, Json(w): Json<Watched>) -> Json<Va
     let e = s.lock().await;
     match e.ledger.set_watched(&w.ids) {
         Ok(()) => Json(json!({"watched": w.ids.len()})),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Send {
+    id: String,
+    on: bool,
+}
+
+/// Let Mimetic send its nudge into a chat you attached a drop to, or stop it.
+async fn api_send(State(s): State<Shared>, Json(r): Json<Send>) -> Json<Value> {
+    let e = s.lock().await;
+    match e.ledger.set_sending(&r.id, r.on) {
+        Ok(()) => Json(json!({"id": r.id, "send": r.on})),
         Err(err) => Json(json!({"error": err.to_string()})),
     }
 }
@@ -629,29 +646,38 @@ fn spawn_watcher(shared: Shared) -> Result<()> {
     Ok(())
 }
 
-/// Never fails and never blocks the thread: if the daemon is down, the hook is a no-op.
+/// Never fails: if the daemon is down, the hook is a no-op. It waits for the daemon only at a
+/// Stop, where the answer can be a nudge you let Mimetic send into that chat.
 async fn hook(harness: &str) {
     let mut input = String::new();
     let _ = std::io::stdin().read_to_string(&mut input);
+    let mut reply = None;
     if let Ok(body) = serde_json::from_str::<Value>(&input) {
+        let stop = body.get("hook_event_name").and_then(Value::as_str) == Some("Stop");
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(3))
+            .timeout(std::time::Duration::from_secs(if stop { 25 } else { 3 }))
             .build();
-        if let Ok(c) = client {
-            let _ = c
+        if let Ok(c) = client
+            && let Ok(r) = c
                 .post(format!(
                     "http://127.0.0.1:{}/hook/{harness}",
                     mimetic::port()
                 ))
                 .json(&body)
                 .send()
-                .await;
+                .await
+            && let Ok(v) = r.json::<Value>().await
+        {
+            reply = v.get("reply").filter(|r| r.is_object()).cloned();
         }
     }
-    // Codex expects JSON on stdout from a Stop hook that exits 0. An empty object means "carry on".
-    if harness == "codex" {
-        println!("{{}}");
+    // Claude Code and Codex both read {"decision":"block","reason":…} from a Stop hook as "keep
+    // going with this". Codex expects JSON from a Stop hook that exits 0; {} means "carry on".
+    match reply {
+        Some(r) => println!("{r}"),
+        None if harness == "codex" => println!("{{}}"),
+        None => {}
     }
 }
 
