@@ -1103,3 +1103,21 @@ async fn a_chat_reached_through_a_symlinked_folder_is_one_chat() {
         Some(real.as_str())
     );
 }
+
+#[test]
+fn each_threads_todos_are_found_without_reading_every_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    Ledger::open(&db).unwrap();
+    let c = rusqlite::Connection::open(&db).unwrap();
+    for sql in [
+        "SELECT * FROM todos WHERE thread_id='t' ORDER BY id",
+        "SELECT * FROM prompts WHERE thread_id='t' ORDER BY id",
+        "SELECT * FROM verdicts WHERE thread_id='t' ORDER BY id",
+    ] {
+        let plan: String = c
+            .query_row(&format!("EXPLAIN QUERY PLAN {sql}"), [], |r| r.get(3))
+            .unwrap();
+        assert!(plan.contains("USING INDEX"), "{sql}: {plan}");
+    }
+}
