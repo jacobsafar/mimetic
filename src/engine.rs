@@ -30,7 +30,7 @@ pub struct Engine {
     pub t3: HashMap<String, crate::t3::T3Thread>,
 }
 
-pub const SEEN_CAP: usize = 200;
+pub const SEEN_CAP: usize = 300;
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Seen {
@@ -117,7 +117,16 @@ impl Engine {
         let n_lines = chunk.lines().count() as u64;
         let events = transcript::parse(harness, path, &chunk, lines + 1);
         let n = events.len();
+        let judge_dir = crate::judge_cli::workdir();
         for ev in &events {
+            // the judge's own sessions are not chats to watch
+            if ev
+                .cwd
+                .as_deref()
+                .is_some_and(|c| std::path::Path::new(c).starts_with(&judge_dir))
+            {
+                continue;
+            }
             self.process(ev, Some(path)).await?;
         }
         self.ledger
@@ -314,6 +323,130 @@ impl Engine {
         }))
     }
 
+    /// What the AI judge is asked about a thread: its to-dos and what happened lately.
+    /// None when there is nothing to judge.
+    pub fn review_prompt(&self, thread: &str) -> Result<Option<(String, Vec<i64>)>> {
+        let todos: Vec<_> = self
+            .ledger
+            .todos(thread)?
+            .into_iter()
+            .filter(|t| t.status != "dropped")
+            .collect();
+        let Some(seen) = self.seen.get(thread).filter(|_| !todos.is_empty()) else {
+            return Ok(None);
+        };
+        let mut p = String::from(REVIEW_PROMPT);
+        p.push_str("\nTO-DOS\n");
+        for (i, t) in todos.iter().enumerate() {
+            let ev = t
+                .evidence
+                .last()
+                .map(|e| {
+                    format!(
+                        " (guessed from L{}: {})",
+                        e.at.line,
+                        crate::model::clip(&e.note, 100)
+                    )
+                })
+                .unwrap_or_default();
+            p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
+        }
+        p.push_str("\nWHAT HAPPENED (oldest first; earlier lines are not shown)\n");
+        for s in seen {
+            let what = match s.kind {
+                "user_prompt" => "user said",
+                "assistant_message" => "agent said",
+                "tool_call" => "ran",
+                "tool_result" if s.verdict == "failed" => "failed",
+                "tool_result" => "result",
+                _ => continue,
+            };
+            p.push_str(&format!(
+                "L{} {what}: {}\n",
+                s.line,
+                crate::model::clip(&s.text, 220)
+            ));
+        }
+        Ok(Some((p, todos.iter().map(|t| t.id).collect())))
+    }
+
+    /// Apply the judge's answer. Returns how many to-dos changed.
+    pub fn apply_review(
+        &mut self,
+        thread: &str,
+        ids: &[i64],
+        answer: &str,
+        judge: &str,
+    ) -> Result<usize> {
+        let Some(items) = crate::judge_cli::json_array(answer) else {
+            anyhow::bail!(
+                "the judge didn't answer in JSON: {}",
+                crate::model::clip(answer.trim(), 200)
+            );
+        };
+        let path = self.ledger.transcript(thread)?.unwrap_or_default();
+        let todos = self.ledger.todos(thread)?;
+        let lines: std::collections::HashMap<u64, &Seen> = self
+            .seen
+            .get(thread)
+            .map(|q| q.iter().map(|s| (s.line, s)).collect())
+            .unwrap_or_default();
+        let mut changed = 0;
+        for it in items {
+            let Some(n) = it.get("id").and_then(Value::as_u64).filter(|n| *n >= 1) else {
+                continue;
+            };
+            let Some(&id) = ids.get(n as usize - 1) else {
+                continue;
+            };
+            let Some(t) = todos.iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
+            let line = it.get("line").and_then(Value::as_u64);
+            let cited = line.and_then(|l| lines.get(&l));
+            let status = match it.get("status").and_then(Value::as_str).unwrap_or("") {
+                "not_a_todo" => "dropped",
+                // done needs a cited result Mimetic itself saw; otherwise it's only a claim
+                "done"
+                    if cited.is_some_and(|s| s.kind == "tool_result" && s.verdict != "failed") =>
+                {
+                    "done"
+                }
+                "done" | "claimed" if cited.is_some() => "claimed",
+                "done" | "claimed" => t.status.as_str(),
+                "open" => "open",
+                _ => continue,
+            };
+            let ev: Vec<Evidence> = match (status, cited) {
+                ("done" | "claimed", Some(s)) => vec![Evidence {
+                    note: format!(
+                        "{}{judge}: {why} (L{}: {})",
+                        if status == "claimed" { "claimed: " } else { "" },
+                        s.line,
+                        crate::model::clip(&s.text, 120)
+                    ),
+                    at: Pointer {
+                        path: path.clone(),
+                        line: s.line,
+                    },
+                }],
+                ("done" | "claimed", None) => t.evidence.clone(),
+                _ => vec![],
+            };
+            if status != t.status || ev != t.evidence {
+                self.ledger.set_todo(id, status, &ev)?;
+                changed += 1;
+            }
+        }
+        self.ledger.verdict(
+            thread,
+            "reviewed",
+            &format!("{judge} checked the to-dos; {changed} changed"),
+        )?;
+        Ok(changed)
+    }
+
     /// Handle a raw hook payload from Claude Code or Codex.
     pub async fn on_hook(&mut self, harness: Harness, payload: &Value) -> Result<Option<Nudge>> {
         let sid = payload
@@ -473,3 +606,14 @@ fn intern(s: &str) -> &'static str {
     ];
     NAMES.iter().find(|n| **n == s).copied().unwrap_or("other")
 }
+
+const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
+Below are the person's to-dos from one chat, then what happened lately (L<line> = line in the transcript). \
+Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
+- done: a successful command result (a passing build, test run, install, deploy, merged PR) shows this exact to-do is done. Cite that result's line.
+- claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
+- open: not done, not mentioned, or the agent said it did not happen.
+- not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
+Cite a line only if it is about that to-do, not just similar words. If a to-do was marked done from a line no longer shown and nothing contradicts it, keep it done with no line.
+Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]
+";

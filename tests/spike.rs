@@ -392,3 +392,42 @@ async fn an_old_ledger_is_rechecked_and_the_feed_survives_a_restart() {
     );
     assert_eq!(e.seen["t"][0].verdict, "to-dos");
 }
+
+#[tokio::test]
+async fn the_judges_answer_replaces_the_guesswork() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let id = e.ledger.threads().unwrap()[0].id.clone();
+    let (prompt, ids) = e.review_prompt(&id).unwrap().expect("something to judge");
+    assert!(
+        prompt.contains("TO-DOS") && prompt.contains("L6 result"),
+        "{prompt}"
+    );
+    let n = ids.len();
+    // 1: done on the passing test run (line 6); 2: claimed with a made-up line stays as it was;
+    // last: not a to-do at all
+    let answer = format!(
+        "Sure:\n```json\n[{{\"id\":1,\"status\":\"done\",\"line\":6,\"why\":\"tests passed\"}},{{\"id\":2,\"status\":\"done\",\"line\":999}},{{\"id\":{n},\"status\":\"not_a_todo\"}}]\n```"
+    );
+    let before = e.ledger.todos(&id).unwrap();
+    e.apply_review(&id, &ids, &answer, "claude").unwrap();
+    let after = e.ledger.todos(&id).unwrap();
+    assert_eq!(after[0].status, "done");
+    assert!(
+        after[0].evidence[0]
+            .note
+            .starts_with("claude: tests passed"),
+        "{:?}",
+        after[0].evidence
+    );
+    assert_eq!(after[1].status, before[1].status);
+    assert_eq!(after[n - 1].status, "dropped");
+    let v = mimetic::view::state(&e, 7, true).unwrap();
+    let shown = serde_json::to_value(&v).unwrap()["threads"][0]["todos"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(shown, n - 1);
+}

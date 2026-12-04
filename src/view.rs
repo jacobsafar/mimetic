@@ -17,6 +17,8 @@ pub struct State {
 #[derive(Serialize)]
 pub struct Mode {
     pub todos: &'static str,
+    /// the AI judge: "claude", "codex" (your own sign-in), or null for word matching
+    pub judge: Option<&'static str>,
     pub triage: &'static str,
     pub read_only: bool,
 }
@@ -71,6 +73,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     Ok(State {
         mode: Mode {
             todos: e.extractor.name(),
+            judge: crate::judge_cli::Provider::from_env().map(|p| p.name()),
             triage: e.judge.name(),
             read_only: true,
         },
@@ -100,27 +103,28 @@ fn view(
         .iter()
         .find(|s| s.kind == "tool_result")
         .is_some_and(|s| s.verdict == "failed");
-    let (state, why) = if !t.todos.is_empty() && open.is_empty() || t.state == "done" {
-        ("done", "Every to-do has proof.".to_string())
-    } else if last_failed && idle > 60 {
-        (
-            "failing",
-            "The last command failed and nothing has run since.".to_string(),
-        )
-    } else if t.state == "would_nudge" {
-        (
-            "speaking",
-            format!(
-                "The agent stopped with {} to-do{} open. Mimetic would speak up.",
-                open.len(),
-                if open.len() == 1 { "" } else { "s" }
-            ),
-        )
-    } else if idle <= 600 {
-        ("working", "Active in the last 10 minutes.".to_string())
-    } else {
-        ("paused", format!("Quiet for {}.", ago(idle)))
-    };
+    let (state, why) =
+        if t.todos.iter().any(|x| x.status != "dropped") && open.is_empty() || t.state == "done" {
+            ("done", "Every to-do has proof.".to_string())
+        } else if last_failed && idle > 60 {
+            (
+                "failing",
+                "The last command failed and nothing has run since.".to_string(),
+            )
+        } else if t.state == "would_nudge" {
+            (
+                "speaking",
+                format!(
+                    "The agent stopped with {} to-do{} open. Mimetic would speak up.",
+                    open.len(),
+                    if open.len() == 1 { "" } else { "s" }
+                ),
+            )
+        } else if idle <= 600 {
+            ("working", "Active in the last 10 minutes.".to_string())
+        } else {
+            ("paused", format!("Quiet for {}.", ago(idle)))
+        };
     let cwd = t.cwd.clone().unwrap_or_default();
     let app = if t3.is_some() || cwd.contains("/.t3/") {
         "T3 Code"
@@ -174,7 +178,12 @@ fn view(
         state,
         why,
         done,
-        todos: t.todos,
+        // a to-do the judge said you never asked for isn't shown
+        todos: t
+            .todos
+            .into_iter()
+            .filter(|x| x.status != "dropped")
+            .collect(),
         seen,
     }
 }

@@ -262,6 +262,27 @@ impl Ledger {
         Ok(())
     }
 
+    /// Replace a to-do's status and proof outright (the judge's call wins over the guesswork).
+    pub fn set_todo(&self, todo: i64, status: &str, ev: &[Evidence]) -> Result<()> {
+        self.db.execute(
+            "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
+            params![todo, status, serde_json::to_string(ev)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn transcript(&self, thread: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT transcript FROM threads WHERE id=?1",
+                [thread],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten())
+    }
+
     pub fn verdict(&self, thread: &str, kind: &str, detail: &str) -> Result<()> {
         self.db.execute(
             "INSERT INTO verdicts(thread_id, at, kind, detail) VALUES(?1,?2,?3,?4)",

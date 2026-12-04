@@ -2,6 +2,7 @@
 pub mod engine;
 pub mod extract;
 pub mod hooks;
+pub mod judge_cli;
 pub mod ledger;
 pub mod model;
 pub mod t3;

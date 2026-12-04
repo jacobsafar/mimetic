@@ -112,6 +112,10 @@ async fn daemon(watch: bool) -> Result<()> {
         spawn_watcher(shared.clone())?;
         tokio::spawn(backfill(shared.clone()));
         tokio::spawn(t3_titles(shared.clone()));
+        if let Some(p) = mimetic::judge_cli::Provider::from_env() {
+            eprintln!("mimetic: the judge is {} (your own sign-in)", p.name());
+            tokio::spawn(reviews(shared.clone(), p));
+        }
     }
     let app = Router::new()
         .route(
@@ -137,6 +141,11 @@ async fn daemon(watch: bool) -> Result<()> {
         .route("/api/state", get(api_state))
         .route("/api/match", post(api_match))
         .route("/api/watched", post(api_watched))
+        .route(
+            "/api/providers",
+            get(|| async { Json(mimetic::judge_cli::status().await) }),
+        )
+        .route("/api/review", post(api_review))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -268,6 +277,70 @@ async fn backfill(shared: Shared) {
 
 /// Refresh T3 Code's thread titles every 30 s. The read happens off the lock; T3's database is
 /// large and busy, so it's opened read-only and only the small title query runs.
+#[derive(serde::Deserialize)]
+struct ReviewReq {
+    id: String,
+}
+
+/// Ask the judge about one thread now.
+async fn api_review(State(s): State<Shared>, Json(r): Json<ReviewReq>) -> Json<Value> {
+    let Some(p) = mimetic::judge_cli::Provider::from_env() else {
+        return Json(
+            json!({"error": "No judge: sign in to Claude Code or Codex in Mimetic's Settings and pick one."}),
+        );
+    };
+    match review(&s, p, &r.id).await {
+        Ok(n) => Json(json!({"changed": n})),
+        Err(err) => Json(json!({"error": format!("{err:#}")})),
+    }
+}
+
+async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result<usize> {
+    // build the question under the lock, ask without it (it takes a while), apply under it
+    let Some((prompt, ids)) = s.lock().await.review_prompt(id)? else {
+        return Ok(0);
+    };
+    let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+    s.lock().await.apply_review(id, &ids, &answer, p.name())
+}
+
+/// Watched chats get judged when something new happened in them, at most every 2 minutes each.
+async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
+    let mut last: std::collections::HashMap<String, (u64, std::time::Instant)> = Default::default();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let due: Vec<(String, u64)> = {
+            let e = s.lock().await;
+            let watched = e.ledger.watched().unwrap_or_default();
+            watched
+                .into_iter()
+                .filter_map(|id| {
+                    let mark = e.seen.get(&id).and_then(|q| q.back()).map(|x| x.line)?;
+                    match last.get(&id) {
+                        Some((m, at)) if *m == mark || at.elapsed().as_secs() < 120 => None,
+                        _ => Some((id, mark)),
+                    }
+                })
+                .collect()
+        };
+        for (id, mark) in due {
+            last.insert(id.clone(), (mark, std::time::Instant::now()));
+            match review(&s, p, &id).await {
+                Ok(n) => eprintln!(
+                    "mimetic: {} checked {}: {n} to-dos changed",
+                    p.name(),
+                    short(&id)
+                ),
+                Err(err) => eprintln!(
+                    "mimetic: {} couldn't check {}: {err:#}",
+                    p.name(),
+                    short(&id)
+                ),
+            }
+        }
+    }
+}
+
 async fn t3_titles(shared: Shared) {
     loop {
         let map = tokio::task::spawn_blocking(mimetic::t3::load)
