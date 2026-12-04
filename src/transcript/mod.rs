@@ -63,6 +63,9 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("<bash-")
         || t.starts_with("<INSTRUCTIONS>")
         || t.starts_with("<turn_aborted")
+        // a Stop hook's reply (Mimetic's own nudge, said as you) comes back in the user's seat
+        || t.starts_with("Stop hook feedback:")
+        || t.starts_with("Stop hook blocking error")
 }
 
 /// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs
