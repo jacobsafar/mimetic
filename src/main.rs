@@ -91,6 +91,7 @@ async fn daemon(watch: bool) -> Result<()> {
     if watch {
         spawn_watcher(shared.clone())?;
         tokio::spawn(backfill(shared.clone()));
+        tokio::spawn(t3_titles(shared.clone()));
     }
     let app = Router::new()
         .route("/", get(|| async { axum::response::Html(include_str!("../ui/index.html")) }))
@@ -195,6 +196,18 @@ async fn backfill(shared: Shared) {
         }
     }
     eprintln!("mimetic: caught up");
+}
+
+/// Refresh T3 Code's thread titles every 30 s. The read happens off the lock; T3's database is
+/// large and busy, so it's opened read-only and only the small title query runs.
+async fn t3_titles(shared: Shared) {
+    loop {
+        let map = tokio::task::spawn_blocking(mimetic::t3::load).await.unwrap_or_default();
+        if !map.is_empty() {
+            shared.lock().await.t3 = map;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
 }
 
 fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {

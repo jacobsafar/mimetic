@@ -146,3 +146,43 @@ async fn codex_reads_message_items_and_legacy_rollouts() {
     e.ingest_file(Harness::Codex, &p.to_string_lossy()).await.unwrap();
     assert_eq!(e.ledger.todos("legacy-1").unwrap().len(), 1);
 }
+
+#[test]
+fn reads_t3_titles_and_subagents() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, payload_json TEXT);
+        CREATE TABLE projection_projects(project_id TEXT, title TEXT);
+        INSERT INTO projection_projects VALUES('p1','No project');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t1','p1','New Personal Project Kickoff',NULL,NULL,'{"lineage":{}}');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t2','p1','Art: glass + cloth',NULL,NULL,'{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t3','p1','Gone',NULL,'2026-01-01',NULL);
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('a','t1','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-1"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('b','t1','{"nativeThreadRef":{"driver":"antigravity","nativeId":"other"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('c','t2','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-2"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('d','t3','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-3"}}');
+    "#).unwrap();
+    let m = mimetic::t3::read_from(&db).unwrap();
+    assert_eq!(m.len(), 2);
+    assert_eq!(m["sess-1"].title, "New Personal Project Kickoff");
+    assert!(!m["sess-1"].subagent);
+    assert!(m["sess-2"].subagent);
+    assert_eq!(m["sess-2"].parent.as_deref(), Some("t1"));
+}
+
+#[tokio::test]
+async fn t3_title_wins_and_exact_sidebar_text_matches() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl")).await.unwrap();
+    e.t3.insert(
+        "5f1c2b7e-claude-sample".into(),
+        mimetic::t3::T3Thread { thread_id: "t1".into(), title: "Billing kickoff".into(), project: Some("web".into()), subagent: false, parent: None, archived: false, settled: false },
+    );
+    let st = mimetic::view::state(&e, 9999, true).unwrap();
+    assert_eq!(st.threads[0].title, "Billing kickoff");
+    assert_eq!(st.threads[0].app, "T3 Code");
+    let req = mimetic::view::MatchRequest { texts: vec!["Billing kickoff".into()], window_title: "T3 Code".into() };
+    let c = mimetic::view::match_chat(&e, &req).unwrap();
+    assert!(c[0].score >= 2.0, "{}", c[0].score);
+}

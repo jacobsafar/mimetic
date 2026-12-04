@@ -77,6 +77,11 @@ impl Ledger {
         for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
             let _ = db.execute(&format!("ALTER TABLE threads ADD COLUMN {col}"), []);
         }
+        // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
+        db.execute_batch(
+            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%');
+             DELETE FROM todos WHERE thread_id IN (SELECT id FROM threads WHERE origin='agent');",
+        )?;
         Ok(Self { db })
     }
 

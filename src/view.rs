@@ -56,8 +56,9 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
         if all && last.is_some_and(|l| (now - l).num_days() > days) {
             continue;
         }
+        let tid = t.id.clone();
         let seen: Vec<Seen> = e.seen.get(&t.id).map(|q| q.iter().rev().take(150).cloned().collect()).unwrap_or_default();
-        threads.push(view(t, seen, &e.counts, last, now));
+        threads.push(view(t, seen, &e.counts, e.t3.get(&tid), last, now));
     }
     Ok(State {
         mode: Mode { todos: e.extractor.name(), triage: e.judge.name(), read_only: true },
@@ -67,7 +68,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     })
 }
 
-fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u64>, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> ThreadView {
+fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u64>, t3: Option<&crate::t3::T3Thread>, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> ThreadView {
     let open: Vec<String> = t.todos.iter().filter(|x| x.status != "done" && x.status != "dropped").map(|x| x.text.clone()).collect();
     let done = t.todos.iter().filter(|x| x.status == "done").count();
     let idle = last.map(|l| (now - l).num_seconds()).unwrap_or(i64::MAX);
@@ -84,7 +85,7 @@ fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u
         ("paused", format!("Quiet for {}.", ago(idle)))
     };
     let cwd = t.cwd.clone().unwrap_or_default();
-    let app = if cwd.contains("/.t3/") {
+    let app = if t3.is_some() || cwd.contains("/.t3/") {
         "T3 Code"
     } else if t.harness == "codex" {
         "Codex"
@@ -92,15 +93,25 @@ fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u
         "Claude Code"
     };
     let base = std::path::Path::new(&cwd).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
-    let project = if cwd.contains("/.t3/scratch") { "T3 scratch".to_string() } else { base };
-    let title = t.title.clone().unwrap_or_else(|| if project.is_empty() { short(&t.id) } else { project.clone() });
+    let project = match t3.and_then(|x| x.project.clone()) {
+        Some(p) => p,
+        None if cwd.contains("/.t3/scratch") => "T3 scratch".to_string(),
+        None => base,
+    };
+    // T3's own title is what you see in its sidebar, so it wins over the first message
+    let title = t3
+        .map(|x| x.title.clone())
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| t.title.clone())
+        .unwrap_or_else(|| if project.is_empty() { short(&t.id) } else { project.clone() });
+    let origin = if t3.is_some_and(|x| x.subagent) { "agent".to_string() } else { t.origin.clone() };
     ThreadView {
         events: counts.get(&t.id).copied().unwrap_or(0),
         draft: if open.is_empty() { None } else { Some(draft_for(&open)) },
         verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
         id: t.id,
         title,
-        origin: t.origin,
+        origin,
         app: app.to_string(),
         project,
         cwd: t.cwd,
@@ -154,6 +165,10 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
     let st = state(e, 7, true)?;
     let mut out = Vec::new();
     for t in st.threads {
+        // sub-agent sessions aren't chats you'd drop onto
+        if t.origin == "agent" {
+            continue;
+        }
         let prompts = e.ledger.prompts(&t.id)?;
         let corpus = format!("{} {}", t.title, prompts.join(" "));
         let mut tw: Vec<String> = crate::triage::words(&corpus);
@@ -166,10 +181,13 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
             let hits = tw.iter().filter(|w| sw.contains(*w)).count() as f64;
             let mut s = hits / (tw.len() as f64).clamp(12.0, 60.0);
             let title = t.title.trim_end_matches('…').to_lowercase();
-            if title.len() >= 6 && (wt.contains(&title) || screen.to_lowercase().contains(&title)) {
+            // the drop landed on a row or header showing exactly this title (T3's sidebar)
+            if title.len() >= 4 && req.texts.iter().take(6).any(|x| x.trim().to_lowercase() == title) {
+                s += 2.0;
+            } else if title.len() >= 6 && (wt.contains(&title) || screen.to_lowercase().contains(&title)) {
                 s += 0.5;
             }
-            s.min(1.5)
+            s.min(3.0)
         };
         out.push(Candidate { id: t.id, title: t.title, app: t.app, state: t.state, score });
     }

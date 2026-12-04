@@ -613,6 +613,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         head.isEnabled = false
         m.addItem(head)
         m.addItem(.separator())
+        if !AXIsProcessTrusted() {
+            item("Allow Accessibility so drops find their chat…") { openAccessibilitySettings() }
+        }
         item("Drops on", state: on) { [weak self] in self?.setOn(!(self?.on ?? true)) }
         item("Show every drop's name", "m", mods: [.command, .option], state: peeking) { [weak self] in self?.togglePeek() }
         m.addItem(.separator())
@@ -753,6 +756,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             m.addItem(i)
         }
         m.addItem(.separator())
+        if !AXIsProcessTrusted() {
+            let allow = MenuAction { [weak self] in self?.remove(d); openAccessibilitySettings() }
+            actions.append(allow)
+            let ai = NSMenuItem(title: "Allow Accessibility so drops find their chat…", action: #selector(MenuAction.fire), keyEquivalent: "")
+            ai.target = allow
+            m.addItem(ai)
+        }
         let cancel = MenuAction { [weak self] in self?.remove(d) }
         actions.append(cancel)
         let ci = NSMenuItem(title: "Cancel", action: #selector(MenuAction.fire), keyEquivalent: "")
@@ -991,6 +1001,15 @@ struct Card: View {
         }
         .padding(14)
         .frame(width: 340)
+    }
+}
+
+/// Opens System Settings at Privacy & Security > Accessibility, with Mimetic added to the list.
+func openAccessibilitySettings() {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
+    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        NSWorkspace.shared.open(u)
     }
 }
 

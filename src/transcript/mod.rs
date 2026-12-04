@@ -72,6 +72,9 @@ pub fn is_relayed(text: &str) -> bool {
         || t.starts_with("<task-notification")
         || t.starts_with("<teammate-message")
         || t.starts_with("<subagent")
+        // T3 Code's orchestrator briefs its sub-agents and hands context to new threads like this
+        || (t.starts_with("Act as the ") && t.contains("sub-agent"))
+        || t.starts_with("Context handoff (")
 }
 
 /// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.

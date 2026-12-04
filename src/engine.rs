@@ -26,6 +26,8 @@ pub struct Engine {
     pub seen: HashMap<String, VecDeque<Seen>>,
     /// Events seen per thread since the daemon started.
     pub counts: HashMap<String, u64>,
+    /// T3 Code's own titles and sub-agent marks, by Claude session id (refreshed by the daemon).
+    pub t3: HashMap<String, crate::t3::T3Thread>,
 }
 
 pub const SEEN_CAP: usize = 200;
@@ -58,7 +60,7 @@ pub struct Nudge {
 
 impl Engine {
     pub fn new(ledger: Ledger, extractor: Extractor, judge: Judge) -> Self {
-        Self { ledger, extractor, judge, attention: VecDeque::new(), ttl: Duration::from_secs(300), last_call: HashMap::new(), stats: Stats::default(), seen: HashMap::new(), counts: HashMap::new() }
+        Self { ledger, extractor, judge, attention: VecDeque::new(), ttl: Duration::from_secs(300), last_call: HashMap::new(), stats: Stats::default(), seen: HashMap::new(), counts: HashMap::new(), t3: HashMap::new() }
     }
 
     /// Read whatever was appended to a transcript since last time and process it.

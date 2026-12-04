@@ -5,6 +5,7 @@ pub mod hooks;
 pub mod ledger;
 pub mod model;
 pub mod transcript;
+pub mod t3;
 pub mod triage;
 pub mod view;
 
