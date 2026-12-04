@@ -16,8 +16,9 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
    by Mimetic for sign-in; API keys, if any, live in the Keychain.
 3. **What you asked for, with proof.** Mimetic makes sure what the person asked for gets done;
    it isn't in charge of shipping. "Done" needs the agent's own work to show it: the change that
-   does the ask, or the run (build, test, install) when that's what was asked. An agent saying so
-   is only "claimed". Never expect or add a PR, merge or deploy nobody asked for.
+   does the ask, the run (build, test, install) when that's what was asked, or the reply itself
+   when the ask was for words (ideas, names, an answer). An agent saying it's done is only
+   "claimed". Never expect or add a PR, merge or deploy nobody asked for.
 4. **Your words only.** To-dos come from what the person typed, never from pasted output, agent
    briefs or coordinator relays.
 5. **Small and obvious.** Prefer the smallest change that makes the right behavior unsurprising.

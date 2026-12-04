@@ -6,8 +6,8 @@
 
 Mimetic reads your Claude Code, Codex and T3 Code
 threads on your Mac, turns **your own words** into a to-do list, and checks each item off only
-when it sees the work itself: the change that does what you asked, or the build, test, install
-or PR you asked for. When an agent stops with work still open, Mimetic drafts what you'd say to push it
+when it sees the work itself: the change that does what you asked, the build, test, install
+or PR you asked for, or the reply that gives the ideas or answer you asked for. When an agent stops with work still open, Mimetic drafts what you'd say to push it
 on. It makes sure you get what you asked for; it isn't in charge of shipping, so it never adds a
 PR, merge or deploy you didn't ask for.
 
@@ -50,8 +50,10 @@ and Codex so it hears the moment an agent stops.
   "build to my phone"). Pasted output, descriptions, questions and vague pushes ("keep going")
   don't. Briefs that another agent or a coordinator wrote into a thread are never your to-dos.
 - **Done means the work is there.** A to-do is done when the agent's own work shows it: the change
-  that does it, or the build, test, install or PR when that's what you asked for. An agent saying
-  "done" only makes it *claimed*. When you drop on a chat that's already going, the drop asks you
+  that does it, the build, test, install or PR when that's what you asked for, or the reply that
+  gives you the ideas or answer you asked for. An agent saying "done" only makes it *claimed*.
+  The judge also sees what the agent did right after each older ask, so work finished early in a
+  long chat still counts. When you drop on a chat that's already going, the drop asks you
   about anything it can't see proof for. With the judge on, Claude or
   Codex reviews each watched chat after it changes and can also mark an item as not a to-do.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
