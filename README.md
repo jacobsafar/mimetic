@@ -49,6 +49,9 @@ and Codex so it hears the moment an agent stops.
 - **To-dos come from your words only.** A sentence counts when it asks for work ("add billing",
   "build to my phone"). Pasted output, descriptions, questions and vague pushes ("keep going")
   don't. Briefs that another agent or a coordinator wrote into a thread are never your to-dos.
+  With the judge on, a to-do that leans on what came before ("make it stay until I close it") is also
+  said plainly ("keep the save toast open until the user closes it"), with your own words
+  under it.
 - **Done means the work is there.** A to-do is done when the agent's own work shows it: the change
   that does it, the build, test, install or PR when that's what you asked for, or the reply that
   gives you the ideas or answer you asked for. An agent saying "done" only makes it *claimed*.

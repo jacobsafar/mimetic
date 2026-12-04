@@ -22,6 +22,9 @@ pub struct Todo {
     /// the line of your message it came from, when that says more than the to-do itself
     #[serde(skip_serializing_if = "Option::is_none")]
     pub context: Option<String>,
+    /// the to-do said so it stands on its own ("them" named), when your words lean on what came before
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plain: Option<String>,
 }
 
 /// The words around a to-do in the message it came from: its own line (and, for a bullet, the line
@@ -136,6 +139,7 @@ impl Ledger {
         for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
             let _ = db.execute(&format!("ALTER TABLE threads ADD COLUMN {col}"), []);
         }
+        let _ = db.execute("ALTER TABLE todos ADD COLUMN plain TEXT", []);
         // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
         db.execute_batch(
             "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');",
@@ -314,7 +318,7 @@ impl Ledger {
 
     pub fn todos(&self, thread: &str) -> Result<Vec<Todo>> {
         let mut st = self.db.prepare(
-            "SELECT t.id, t.thread_id, t.text, t.status, t.evidence, p.text FROM todos t \
+            "SELECT t.id, t.thread_id, t.text, t.status, t.evidence, p.text, t.plain FROM todos t \
              LEFT JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1 ORDER BY t.id",
         )?;
         let rows = st.query_map([thread], |r| {
@@ -328,20 +332,31 @@ impl Ledger {
                 text,
                 status: r.get(3)?,
                 evidence: serde_json::from_str(&ev).unwrap_or_default(),
+                plain: r.get(6)?,
             })
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
-    /// Where in the transcript each of a thread's to-dos was asked: (to-do, path, line).
-    pub fn asked_at(&self, thread: &str) -> Result<Vec<(i64, String, u64)>> {
+    /// Where in the transcript each of a thread's to-dos was asked, and the message it came from:
+    /// (to-do, path, line, message).
+    pub fn asked_at(&self, thread: &str) -> Result<Vec<(i64, String, u64, String)>> {
         let mut st = self.db.prepare(
-            "SELECT t.id, p.path, p.line FROM todos t JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1",
+            "SELECT t.id, p.path, p.line, p.text FROM todos t JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1",
         )?;
         let rows = st.query_map([thread], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64, r.get(3)?))
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Say a to-do so it stands on its own. Your own words stay as they were.
+    pub fn set_plain(&self, todo: i64, plain: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE todos SET plain=?2 WHERE id=?1",
+            params![todo, plain],
+        )?;
+        Ok(())
     }
 
     pub fn mark(&self, todo: i64, status: &str, ev: Option<Evidence>) -> Result<()> {
