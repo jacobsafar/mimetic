@@ -1504,6 +1504,27 @@ async fn a_new_message_after_done_reopens_the_chat_until_the_next_stop() {
 }
 
 #[tokio::test]
+async fn an_answer_given_for_you_is_shown_only_until_the_chat_moves_on() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "The toast stays open now.\n\nShould I also add a test for it?",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert_eq!(s.threads[0].decisions.len(), 1);
+    // you write again: the question is behind you
+    let more = serde_json::json!({"type":"user","sessionId":"ask","timestamp":"2026-12-02T10:10:00Z","message":{"role":"user","content":"Also make the menu load in under a second"}});
+    let text = std::fs::read_to_string(&path).unwrap();
+    std::fs::write(&path, format!("{text}{more}\n")).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert!(s.threads[0].decisions.is_empty());
+}
+
+#[tokio::test]
 async fn mimetics_own_nudge_coming_back_is_not_your_words() {
     let mut e = engine();
     let dir = tempfile::tempdir().unwrap();
