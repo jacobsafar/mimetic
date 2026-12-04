@@ -40,6 +40,25 @@ impl Account {
         }
     }
 
+    /// The file where this account's hooks live.
+    pub fn hooks_file(&self) -> PathBuf {
+        let home = dirs::home_dir().unwrap_or_default();
+        match (self.driver, self.home_dir()) {
+            (Provider::Claude, Some(h)) => h.join("settings.json"),
+            (Provider::Claude, None) => home.join(".claude/settings.json"),
+            (Provider::Codex, Some(h)) => h.join("hooks.json"),
+            (Provider::Codex, None) => std::env::var_os("CODEX_HOME")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| home.join(".codex"))
+                .join("hooks.json"),
+        }
+    }
+
+    /// Mimetic's hook is in this account, so it hears when an agent stops (and can speak for you).
+    pub fn hooked(&self) -> bool {
+        std::fs::read_to_string(self.hooks_file()).is_ok_and(|t| t.contains("hook --harness"))
+    }
+
     /// The variable that points the CLI at this account's home, if it has its own.
     pub fn env(&self) -> Option<(&'static str, PathBuf)> {
         let var = match self.driver {
@@ -217,6 +236,27 @@ mod tests {
         assert_eq!(merged[0].name, "Claude");
         assert!(!merged[0].enabled && !merged[1].enabled);
         assert_eq!(merge(&merged, &got), merged);
+    }
+
+    #[test]
+    fn an_account_knows_whether_mimetics_hook_is_in_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = Account {
+            id: "work".into(),
+            driver: Provider::Claude,
+            name: "Work".into(),
+            home: Some(dir.path().to_string_lossy().into_owned()),
+            enabled: true,
+        };
+        assert!(!a.hooked(), "no settings file yet");
+        std::fs::write(dir.path().join("settings.json"), r#"{"hooks":{}}"#).unwrap();
+        assert!(!a.hooked());
+        std::fs::write(
+            dir.path().join("settings.json"),
+            r#"{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"/Applications/Mimetic.app/Contents/MacOS/mimetic hook --harness claude"}]}]}}"#,
+        )
+        .unwrap();
+        assert!(a.hooked());
     }
 
     #[test]

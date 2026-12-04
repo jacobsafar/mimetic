@@ -56,6 +56,8 @@ struct Account: Codable, Identifiable, Equatable {
 struct AccountStatus: Decodable {
     let id: String; let driver: String; let name: String; let home: String?; let enabled: Bool
     let installed: Bool; let signed_in: Bool; let path: String?
+    /// Mimetic's hook is in this account (it hears when an agent stops)
+    let hooked: Bool?
     var account: Account { Account(id: id, driver: driver, name: name, home: home, enabled: enabled) }
 }
 struct ProvidersResp: Decodable { let accounts: [AccountStatus]; let t3: Bool? }
@@ -1647,17 +1649,18 @@ struct SettingsView: View {
     var body: some View {
         Form {
             Section {
-                Text("Mimetic watches your Claude Code, T3 Code and Codex threads on this Mac. It only reads: it never types into a chat.")
+                Text("Mimetic watches your Claude Code, T3 Code and Codex threads on this Mac. It only reads, unless you turn on Speak for me for a chat (right-click its drop).")
                     .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Section(header: Text("Connect your coding apps")) {
-                Text("Adds Mimetic's hook to Claude Code and Codex so it hears when an agent stops. Your other hooks are kept and a backup is saved next to each file.")
+                Text("Signing in lets Mimetic's judge use an account. The hook is separate: it lets Mimetic hear when an agent stops, so it can nudge or answer for you. This adds it to every account below. Your other hooks are kept and a backup is saved next to each file.")
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Connect Claude Code and Codex") {
                         hooksNote = inApplications
                             ? Backend.run(["hooks", "--apply"]).trimmingCharacters(in: .whitespacesAndNewlines)
                             : "Move Mimetic to your Applications folder first, then try again, so the hooks point at a place that stays put."
+                        Task { await loadProviders() }
                     }
                     Spacer()
                 }
@@ -1676,8 +1679,8 @@ struct SettingsView: View {
                         })).labelsHidden()
                         VStack(alignment: .leading, spacing: 1) {
                             Text(a.name)
-                            Text("\(a.driver == "claude" ? "Claude Code" : "Codex") · \(a.home ?? (a.driver == "claude" ? "~/.claude" : "~/.codex"))")
-                                .font(.caption).foregroundColor(.secondary)
+                            Text("\(a.driver == "claude" ? "Claude Code" : "Codex") · \(a.home ?? (a.driver == "claude" ? "~/.claude" : "~/.codex")) · \(a.hooked == true ? "hook connected" : "no hook yet")")
+                                .font(.caption).foregroundColor(a.hooked == true ? .secondary : .orange)
                         }
                         Spacer()
                         if a.signed_in {
