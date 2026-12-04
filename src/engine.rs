@@ -42,6 +42,33 @@ const REPLY_CAP: usize = 12;
 
 pub const SEEN_CAP: usize = 300;
 
+/// The part of your message around a to-do: what led up to it and a little after.
+fn around(msg: &str, todo: &str) -> String {
+    let lower = msg.to_lowercase();
+    let head: String = todo
+        .to_lowercase()
+        .split_whitespace()
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(" ");
+    let chars: Vec<char> = msg.chars().collect();
+    let at = lower
+        .find(&head)
+        .map(|b| lower[..b].chars().count())
+        .unwrap_or(0)
+        .min(chars.len());
+    let from = at.saturating_sub(300);
+    let to = (at + todo.chars().count() + 100).min(chars.len());
+    let mut s: String = chars[from..to].iter().collect();
+    if from > 0 {
+        s.insert(0, '…');
+    }
+    if to < chars.len() {
+        s.push('…');
+    }
+    s
+}
+
 /// One line of what happened, as the judge reads it.
 fn say(s: &Seen) -> Option<String> {
     let what = match s.kind {
@@ -525,11 +552,10 @@ impl Engine {
         };
         let first = seen.iter().map(|s| s.line).min().unwrap_or(0);
         // to-dos asked before the lines shown, still to settle
-        let older: Vec<(i64, String, u64)> = self
-            .ledger
-            .asked_at(thread)?
-            .into_iter()
-            .filter(|(id, _, line)| {
+        let asked = self.ledger.asked_at(thread)?;
+        let older: Vec<&(i64, String, u64, String)> = asked
+            .iter()
+            .filter(|(id, _, line, _)| {
                 *line < first
                     && todos
                         .iter()
@@ -537,7 +563,7 @@ impl Engine {
             })
             .collect();
         let mut after: HashMap<i64, Vec<Seen>> = HashMap::new();
-        for (id, path, line) in &older {
+        for (id, path, line, _) in older {
             after.insert(*id, self.reply_after(path, *line));
         }
         let seen = &self.seen[thread];
@@ -559,6 +585,15 @@ impl Engine {
                     .unwrap_or_default()
             };
             p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
+            // once per to-do: the words around it, so it can be said to stand on its own
+            if t.plain.is_none()
+                && let Some((.., msg)) = asked.iter().find(|a| a.0 == t.id)
+            {
+                p.push_str(&format!(
+                    "   (the person's message: \"{}\")\n",
+                    around(msg, &t.text).replace('\n', " ")
+                ));
+            }
         }
         let mut shown = Vec::new();
         if after.values().any(|v| !v.is_empty()) {
@@ -691,6 +726,17 @@ impl Engine {
             let Some(&id) = ids.get(n as usize - 1) else {
                 continue;
             };
+            // the to-do said on its own, kept once; your own words stay as they were
+            if let Some(plain) = it
+                .get("plain")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|p| !p.is_empty() && p.chars().count() <= 160)
+                && todos.iter().any(|t| t.id == id && t.plain.is_none())
+            {
+                self.ledger.set_plain(id, plain)?;
+                changed += 1;
+            }
             let Some(t) = todos.iter().find(|t| t.id == id && !t.by_you()) else {
                 continue;
             };
@@ -807,9 +853,13 @@ pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
     let mut remaining = remaining.to_vec();
     remaining.sort_by_key(|t| std::cmp::Reverse(crate::triage::words(&t.text).len().min(4)));
     // each item with what I said around it, so the agent knows exactly which ask it is
-    let item = |t: &crate::ledger::Todo| match &t.context {
-        Some(c) => format!("{} (I said: \"{c}\")", lower_first(&t.text)),
-        None => lower_first(&t.text),
+    let item = |t: &crate::ledger::Todo| {
+        let what = lower_first(t.plain.as_deref().unwrap_or(&t.text));
+        match (&t.context, &t.plain) {
+            (Some(c), _) => format!("{what} (I said: \"{c}\")"),
+            (None, Some(_)) => format!("{what} (I said: \"{}\")", t.text),
+            (None, None) => what,
+        }
     };
     let more = remaining.len().saturating_sub(3);
     // asked, not told: Mimetic may have missed the proof
@@ -934,5 +984,6 @@ Your job is whether what the person asked for got done, not whether it shipped: 
 - open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done in lines not shown: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
 Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
-Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]
+For each to-do shown with the person's message, also give \"plain\": the to-do said so it makes sense on its own to someone who never saw the chat, in under 15 words. Name what words like 'them', 'those', 'it' or 'that' point to, using the message or the lines shown, and keep the person's own wording otherwise. If it already stands on its own, repeat it.
+Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\", \"plain\": \"Keep the save toast open until the user closes it\"}]
 ";

@@ -197,8 +197,9 @@ function todoHTML(t,x){
   const why=you?(done?"You marked this done.":"You marked this not done. Mimetic leaves it open until you change it.")
     :done?"Checked off because Mimetic saw proof."
     :"Not done yet. Mimetic checks this off only when it sees the work itself (the change, or the run you asked for), never just because the agent says so.";
-  const body=`<p class="sum">${why}</p>${ev}<button class="mark" data-todo="${x.id}" data-done="${done?0:1}">${done?"Mark not done":"Mark done"}</button>`;
-  return `<li class="${x.status}"><details data-k="${esc(k)}"${openSet.has(k)?" open":""}><summary><i class="box">${done?"✓":""}</i><span>${esc(x.text)}</span><em>${label}</em></summary><div class="evi">${body}</div></details></li>`;
+  const said=x.plain?`<p class="sum" style="color:#8b939c">You said: “${esc(x.context||x.text)}”</p>`:"";
+  const body=`${said}<p class="sum">${why}</p>${ev}<button class="mark" data-todo="${x.id}" data-done="${done?0:1}">${done?"Mark not done":"Mark done"}</button>`;
+  return `<li class="${x.status}"><details data-k="${esc(k)}"${openSet.has(k)?" open":""}><summary><i class="box">${done?"✓":""}</i><span>${esc(x.plain||x.text)}</span><em>${label}</em></summary><div class="evi">${body}</div></details></li>`;
 }
 
 // the thread, the agent that started it, and the sub-agents it started, each with what's left

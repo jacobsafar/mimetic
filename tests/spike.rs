@@ -914,3 +914,57 @@ async fn ideas_given_long_ago_count_as_done() {
         t.evidence
     );
 }
+
+#[tokio::test]
+async fn a_todo_that_leans_on_what_came_before_is_said_plainly() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("plain.jsonl");
+    std::fs::write(
+        &p,
+        r#"{"type":"user","sessionId":"plain","cwd":"/Users/you/acme/notes","message":{"role":"user","content":"The save toast closes too fast. Make it stay until the user closes it."}}
+{"type":"assistant","sessionId":"plain","message":{"role":"assistant","content":[{"type":"text","text":"On it."}]}}
+"#,
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let todos = e.ledger.todos("plain").unwrap();
+    let them = todos
+        .iter()
+        .find(|t| t.text.starts_with("Make it stay"))
+        .unwrap_or_else(|| panic!("{todos:?}"))
+        .clone();
+    let (prompt, ids) = e.review_prompt("plain").unwrap().unwrap();
+    assert!(
+        prompt.contains("the person's message: \"The save toast closes too fast."),
+        "{prompt}"
+    );
+    let n = ids.iter().position(|i| *i == them.id).unwrap() + 1;
+    let answer = format!(
+        "[{{\"id\":{n},\"status\":\"open\",\"plain\":\"Keep the save toast open until the user closes it\"}}]"
+    );
+    e.apply_review("plain", &ids, &answer, "claude").unwrap();
+    let t = e
+        .ledger
+        .todos("plain")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == them.id)
+        .unwrap();
+    // your words stay; the plain version sits beside them
+    assert_eq!(t.text, them.text);
+    assert_eq!(
+        t.plain.as_deref(),
+        Some("Keep the save toast open until the user closes it")
+    );
+    let draft = mimetic::engine::draft_for(std::slice::from_ref(&t));
+    assert!(
+        draft.contains("keep the save toast open until the user closes it (I said:"),
+        "{draft}"
+    );
+    // asked once: the message isn't sent again for a to-do already said plainly
+    let (prompt, _) = e.review_prompt("plain").unwrap().unwrap();
+    assert!(!prompt.contains("(the person's message:"), "{prompt}");
+}

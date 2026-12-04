@@ -21,6 +21,12 @@ struct Evidence: Decodable { let note: String }
 struct Todo: Decodable {
     let id: Int64; let text: String; let status: String
     let evidence: [Evidence]?
+    /// the to-do said so it stands on its own; `text` stays your own words
+    let plain: String?
+    let context: String?
+    var shown: String { plain ?? text }
+    /// what you typed, when the shown line is a plainer version of it
+    var yourWords: String? { plain == nil ? nil : (context ?? text) }
     /// you marked it yourself; nothing automatic changes it
     var byYou: Bool { (evidence ?? []).contains { $0.note.hasPrefix("you: ") } }
 }
@@ -1297,7 +1303,11 @@ struct Card: View {
     /// One question: did this get done?
     func askRow(_ x: Todo) -> some View {
         VStack(alignment: .leading, spacing: 5) {
-            Text(x.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+            Text(x.shown).font(.callout).fixedSize(horizontal: false, vertical: true)
+            if let w = x.yourWords {
+                Text("You said: “\(w)”").font(.caption).foregroundColor(.secondary)
+                    .lineLimit(3).fixedSize(horizontal: false, vertical: true)
+            }
             HStack(spacing: 6) {
                 Button("Done") {
                     answered.insert(x.id); marked[x.id] = "done"
@@ -1332,9 +1342,10 @@ struct Card: View {
             }
             .buttonStyle(.plain)
             .help(st == "done" ? "Mark not done" : "Mark done")
-            Text(x.text).font(.callout).foregroundColor(st == "done" ? .secondary : .primary)
+            Text(x.shown).font(.callout).foregroundColor(st == "done" ? .secondary : .primary)
                 .strikethrough(st == "done")
                 .fixedSize(horizontal: false, vertical: true)
+                .help(x.yourWords.map { "You said: “\($0)”" } ?? "")
         }
     }
 

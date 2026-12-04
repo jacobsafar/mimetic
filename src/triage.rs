@@ -503,6 +503,7 @@ mod tests {
             status: "open".into(),
             evidence: vec![],
             context: None,
+            plain: None,
         }
     }
     fn ev(kind: EventKind) -> Event {
