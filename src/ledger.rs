@@ -333,6 +333,17 @@ impl Ledger {
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
+    /// Where in the transcript each of a thread's to-dos was asked: (to-do, path, line).
+    pub fn asked_at(&self, thread: &str) -> Result<Vec<(i64, String, u64)>> {
+        let mut st = self.db.prepare(
+            "SELECT t.id, p.path, p.line FROM todos t JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1",
+        )?;
+        let rows = st.query_map([thread], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get::<_, i64>(2)? as u64))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
     pub fn mark(&self, todo: i64, status: &str, ev: Option<Evidence>) -> Result<()> {
         let cur: String =
             self.db

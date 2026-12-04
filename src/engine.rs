@@ -30,9 +30,34 @@ pub struct Engine {
     pub t3: HashMap<String, crate::t3::T3Thread>,
     /// sub-agents already read again once (see `catch_up`)
     reread: HashSet<String>,
+    /// what the agent did right after a message of yours, by (transcript, line); kept once the
+    /// next message of yours closes it
+    replies: HashMap<(String, u64), Vec<Seen>>,
+    /// the older lines the judge was last shown per thread, so it can cite them
+    shown: HashMap<String, Vec<Seen>>,
 }
 
+/// How much of what the agent did after an older message of yours the judge gets to see.
+const REPLY_CAP: usize = 12;
+
 pub const SEEN_CAP: usize = 300;
+
+/// One line of what happened, as the judge reads it.
+fn say(s: &Seen) -> Option<String> {
+    let what = match s.kind {
+        "user_prompt" => "user said",
+        "assistant_message" => "agent said",
+        "tool_call" => "ran",
+        "tool_result" if s.verdict == "failed" => "failed",
+        "tool_result" => "result",
+        _ => return None,
+    };
+    Some(format!(
+        "L{} {what}: {}\n",
+        s.line,
+        crate::model::clip(&s.text, 600)
+    ))
+}
 
 #[derive(Debug, Clone, serde::Serialize)]
 pub struct Seen {
@@ -97,6 +122,8 @@ impl Engine {
             counts: HashMap::new(),
             t3: HashMap::new(),
             reread: HashSet::new(),
+            replies: HashMap::new(),
+            shown: HashMap::new(),
         }
     }
 
@@ -483,9 +510,10 @@ impl Engine {
         Ok(changed)
     }
 
-    /// What the AI judge is asked about a thread: its to-dos and what happened lately.
+    /// What the AI judge is asked about a thread: its to-dos and what happened lately, plus what
+    /// the agent did right after each older to-do was asked, so work done long ago can still be seen.
     /// None when there is nothing to judge.
-    pub fn review_prompt(&self, thread: &str) -> Result<Option<(String, Vec<i64>)>> {
+    pub fn review_prompt(&mut self, thread: &str) -> Result<Option<(String, Vec<i64>)>> {
         let todos: Vec<_> = self
             .ledger
             .todos(thread)?
@@ -495,6 +523,24 @@ impl Engine {
         let Some(seen) = self.seen.get(thread).filter(|_| !todos.is_empty()) else {
             return Ok(None);
         };
+        let first = seen.iter().map(|s| s.line).min().unwrap_or(0);
+        // to-dos asked before the lines shown, still to settle
+        let older: Vec<(i64, String, u64)> = self
+            .ledger
+            .asked_at(thread)?
+            .into_iter()
+            .filter(|(id, _, line)| {
+                *line < first
+                    && todos
+                        .iter()
+                        .any(|t| t.id == *id && t.status != "done" && !t.by_you())
+            })
+            .collect();
+        let mut after: HashMap<i64, Vec<Seen>> = HashMap::new();
+        for (id, path, line) in &older {
+            after.insert(*id, self.reply_after(path, *line));
+        }
+        let seen = &self.seen[thread];
         let mut p = String::from(REVIEW_PROMPT);
         p.push_str("\nTO-DOS\n");
         for (i, t) in todos.iter().enumerate() {
@@ -514,23 +560,94 @@ impl Engine {
             };
             p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
         }
-        p.push_str("\nWHAT HAPPENED (oldest first; earlier lines are not shown)\n");
-        for s in seen {
-            let what = match s.kind {
-                "user_prompt" => "user said",
-                "assistant_message" => "agent said",
-                "tool_call" => "ran",
-                "tool_result" if s.verdict == "failed" => "failed",
-                "tool_result" => "result",
-                _ => continue,
-            };
-            p.push_str(&format!(
-                "L{} {what}: {}\n",
-                s.line,
-                crate::model::clip(&s.text, 220)
-            ));
+        let mut shown = Vec::new();
+        if after.values().any(|v| !v.is_empty()) {
+            p.push_str("\nRIGHT AFTER OLDER TO-DOS WERE ASKED (what the agent did next)\n");
+            for (i, t) in todos.iter().enumerate() {
+                let Some(lines) = after.get(&t.id).filter(|v| !v.is_empty()) else {
+                    continue;
+                };
+                p.push_str(&format!("after to-do {}:\n", i + 1));
+                for s in lines {
+                    if let Some(l) = say(s) {
+                        p.push_str(&l);
+                    }
+                }
+                shown.extend(lines.iter().cloned());
+            }
         }
+        p.push_str("\nWHAT HAPPENED LATELY (oldest first; earlier lines are not shown)\n");
+        for s in seen {
+            if let Some(l) = say(s) {
+                p.push_str(&l);
+            }
+        }
+        self.shown.insert(thread.to_string(), shown);
         Ok(Some((p, todos.iter().map(|t| t.id).collect())))
+    }
+
+    /// What the agent did right after the message of yours at `line`, up to your next message.
+    /// A finished stretch is kept; the file is read again only for one still going.
+    fn reply_after(&mut self, path: &str, line: u64) -> Vec<Seen> {
+        let key = (path.to_string(), line);
+        if let Some(v) = self.replies.get(&key) {
+            return v.clone();
+        }
+        let Some(harness) = transcript::detect(path) else {
+            return vec![];
+        };
+        let real = std::fs::canonicalize(path)
+            .map(|p| p.to_string_lossy().to_string())
+            .unwrap_or(path.to_string());
+        let Ok(f) = std::fs::File::open(&real) else {
+            return vec![];
+        };
+        let mut out = Vec::new();
+        let mut closed = false;
+        let mut buf = Vec::new();
+        let mut r = std::io::BufReader::new(f);
+        let mut n = 0u64;
+        while !closed && out.len() < REPLY_CAP {
+            buf.clear();
+            match std::io::BufRead::read_until(&mut r, b'\n', &mut buf) {
+                Ok(0) | Err(_) => break,
+                Ok(_) => n += 1,
+            }
+            if n <= line {
+                continue;
+            }
+            let raw = String::from_utf8_lossy(&buf);
+            for ev in transcript::parse(harness, path, &raw, n) {
+                if matches!(ev.kind, EventKind::UserPrompt { .. }) {
+                    closed = true;
+                    break;
+                }
+                let kind = crate::triage::kind_name(&ev.kind);
+                let failed = matches!(ev.kind, EventKind::ToolResult { is_error: true, .. });
+                // the agent's own words can be the answer you asked for: keep more of them
+                let room = if kind == "assistant_message" {
+                    600
+                } else {
+                    220
+                };
+                out.push(Seen {
+                    at: ev.timestamp.clone(),
+                    line: ev.at.line,
+                    kind,
+                    text: crate::model::clip(&ev.text().replace('\n', " "), room),
+                    verdict: if failed { "failed" } else { "kept" },
+                    todo: None,
+                });
+                if out.len() >= REPLY_CAP {
+                    closed = true;
+                    break;
+                }
+            }
+        }
+        if closed {
+            self.replies.insert(key, out.clone());
+        }
+        out
     }
 
     /// Apply the judge's answer. Returns how many to-dos changed.
@@ -549,13 +666,17 @@ impl Engine {
         };
         let path = self.ledger.transcript(thread)?.unwrap_or_default();
         let todos = self.ledger.todos(thread)?;
-        let lines: std::collections::HashMap<u64, &Seen> = self
+        let recent: HashMap<u64, &Seen> = self
             .seen
             .get(thread)
             .map(|q| q.iter().map(|s| (s.line, s)).collect())
             .unwrap_or_default();
-        // the first line the judge was shown; anything older it couldn't see
-        let first = lines.keys().min().copied().unwrap_or(0);
+        // the first line of the recent stretch; anything older the judge saw only if shown after a to-do
+        let first = recent.keys().min().copied().unwrap_or(0);
+        let mut lines = recent;
+        for s in self.shown.get(thread).into_iter().flatten() {
+            lines.entry(s.line).or_insert(s);
+        }
         let claimed_before = |t: &crate::ledger::Todo| {
             t.status == "claimed"
                 && t.evidence
@@ -576,21 +697,30 @@ impl Engine {
             let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
             let line = it.get("line").and_then(Value::as_u64);
             let cited = line.and_then(|l| lines.get(&l));
-            let status = match it.get("status").and_then(Value::as_str).unwrap_or("") {
+            let said = it.get("status").and_then(Value::as_str).unwrap_or("");
+            let answered = said == "answered";
+            let status = match said {
                 "not_a_todo" => "dropped",
+                // you asked for something the agent hands over in words (ideas, names, an answer):
+                // its reply giving it is the work
+                "answered" if cited.is_some_and(|s| s.kind == "assistant_message") => "done",
                 // done needs a cited result Mimetic itself saw; otherwise it's only a claim
                 "done"
                     if cited.is_some_and(|s| s.kind == "tool_result" && s.verdict != "failed") =>
                 {
                     "done"
                 }
-                "done" | "claimed" if cited.is_some() => "claimed",
+                "done" | "answered" | "claimed" if cited.is_some() => "claimed",
                 // proof from before the lines shown: keep what was proven, not what was only claimed
-                "done" if t.status == "done" => "done",
+                "done" | "answered" if t.status == "done" => "done",
                 // a claim from before the lines shown stays a claim: the judge can't see it, and
                 // nothing it cites says otherwise
-                "done" | "claimed" | "open" if cited.is_none() && claimed_before(t) => "claimed",
-                "done" | "claimed" => "open",
+                "done" | "answered" | "claimed" | "open"
+                    if cited.is_none() && claimed_before(t) =>
+                {
+                    "claimed"
+                }
+                "done" | "answered" | "claimed" => "open",
                 "open" => "open",
                 _ => continue,
             };
@@ -598,7 +728,11 @@ impl Engine {
                 ("done" | "claimed", Some(s)) => vec![Evidence {
                     note: format!(
                         "{}{judge}: {why} (L{}: {})",
-                        if status == "claimed" { "claimed: " } else { "" },
+                        match status {
+                            "claimed" => "claimed: ",
+                            _ if answered => "answered: ",
+                            _ => "",
+                        },
                         s.line,
                         crate::model::clip(&s.text, 120)
                     ),
@@ -791,12 +925,13 @@ Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a mater
 ";
 
 const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
-Below are the person's to-dos from one chat, then what happened lately (L<line> = line in the transcript). \
+Below are the person's to-dos from one chat, what the agent did right after older to-dos were asked, then what happened lately (L<line> = line in the transcript). \
 Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
 Your job is whether what the person asked for got done, not whether it shipped: never expect a PR, merge, deploy or cleanup the to-do doesn't ask for.
 - done: a result below shows this exact to-do happened: the change that does it (a file written or edited for exactly this, with nothing later saying it broke), or a successful run when the to-do is to run, build, test or install something (or a PR or deploy, only when it asks for one). Cite that result's line.
+- answered: the to-do asks for something the agent hands over in its reply (ideas, names, options, an answer, an explanation, a plan), and an agent line below gives it. Cite that line. A reply that only says the work is done is claimed, not answered.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
-- open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done earlier: answer open with no line.
+- open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done in lines not shown: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
 Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
 Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]

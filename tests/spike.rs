@@ -853,3 +853,64 @@ fn each_item_in_the_draft_carries_what_you_said_around_it() {
     assert!(d.contains("(I said: \"add the welcome line"), "{d}");
     assert!(d.ends_with("if not, can you finish them?"), "{d}");
 }
+
+#[tokio::test]
+async fn ideas_given_long_ago_count_as_done() {
+    // you asked for name ideas early on; the agent gave them, then worked on for hundreds of lines
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("long.jsonl");
+    let user = |t: &str| {
+        format!(
+            r#"{{"type":"user","sessionId":"long","cwd":"/Users/you/acme/cafe","message":{{"role":"user","content":"{t}"}}}}"#
+        )
+    };
+    let agent = |t: &str| {
+        format!(
+            r#"{{"type":"assistant","sessionId":"long","message":{{"role":"assistant","content":[{{"type":"text","text":"{t}"}}]}}}}"#
+        )
+    };
+    let mut lines = vec![
+        user("Give me name ideas for the cafe app"),
+        agent("Here are some names: Bean There, Brew Haven, Cup Club."),
+    ];
+    for i in 0..400 {
+        lines.push(agent(&format!("Working on the menu screen, step {i}.")));
+    }
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let todos = e.ledger.todos("long").unwrap();
+    let ideas = todos
+        .iter()
+        .find(|t| t.text.contains("name ideas"))
+        .unwrap_or_else(|| panic!("{todos:?}"))
+        .id;
+    assert!(
+        e.seen["long"].iter().all(|s| s.line > 2),
+        "the reply fell out of the window"
+    );
+
+    let (prompt, ids) = e.review_prompt("long").unwrap().unwrap();
+    assert!(
+        prompt.contains("L2 agent said: Here are some names: Bean There"),
+        "{prompt}"
+    );
+    let n = ids.iter().position(|i| *i == ideas).unwrap() + 1;
+    let answer =
+        format!("[{{\"id\":{n},\"status\":\"answered\",\"line\":2,\"why\":\"gave three names\"}}]");
+    e.apply_review("long", &ids, &answer, "claude").unwrap();
+    let t = e
+        .ledger
+        .todos("long")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == ideas)
+        .unwrap();
+    assert_eq!(t.status, "done", "{:?}", t.evidence);
+    assert!(
+        t.evidence[0].note.starts_with("answered: claude"),
+        "{:?}",
+        t.evidence
+    );
+}
