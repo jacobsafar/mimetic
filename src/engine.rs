@@ -1029,24 +1029,146 @@ impl Engine {
             self.ingest_file(harness, p).await?;
         }
         if event == "Stop" && !sid.is_empty() {
-            let Some(mut n) = self.on_stop(&sid)? else {
-                return Ok(None);
-            };
-            // sent only into a chat with a drop on it and sending switched on, and never right
-            // after a nudge (the agent stopping again is its answer; you take it from there)
+            // never right after Mimetic spoke (the agent stopping again is its answer; you take
+            // it from there)
             let again = payload
                 .get("stop_hook_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            n.send = !again
-                && self.ledger.watched()?.contains(&sid)
-                && self.ledger.sending()?.contains(&sid);
+            let watched = self.ledger.watched()?.contains(&sid);
+            // sent only into a chat with a drop on it and sending switched on
+            let sending = watched && !again && self.ledger.sending()?.contains(&sid);
+            if watched && !again {
+                let reply = payload
+                    .get("last_assistant_message")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| tp.and_then(|p| last_reply(harness, p)));
+                if let Some(reply) = reply
+                    && let Some(q) = crate::decide::question_in(&reply)
+                {
+                    return self.decide_for_you(&sid, q, &reply, sending).await;
+                }
+            }
+            let changes = if sending {
+                self.changes_to_send(&sid)?
+            } else {
+                String::new()
+            };
+            let mut n = match self.on_stop(&sid)? {
+                Some(n) => n,
+                // nothing new to nudge about, but you changed an answer: that still goes
+                None if !changes.is_empty() => Nudge {
+                    thread: sid.clone(),
+                    remaining: vec![],
+                    draft: String::new(),
+                    send: false,
+                },
+                None => return Ok(None),
+            };
+            n.send = sending;
             if n.send {
+                n.draft = join(&changes, &n.draft);
                 self.ledger.verdict(&sid, "nudged", &n.draft)?;
             }
             return Ok(Some(n));
         }
         Ok(None)
+    }
+
+    /// The agent stopped to ask you something. Answer the way you most likely would, from what
+    /// you asked for, unless the step can't be undone: that one waits for you (the drop goes gold).
+    async fn decide_for_you(
+        &mut self,
+        sid: &str,
+        q: crate::decide::Question,
+        reply: &str,
+        sending: bool,
+    ) -> Result<Option<Nudge>> {
+        use crate::decide::{Decision, cannot_undo, reply_for, settle};
+        let asked: Vec<String> = {
+            let p = self.ledger.prompts(sid)?;
+            p[p.len().saturating_sub(6)..].to_vec()
+        };
+        let jev = if cannot_undo(&q.text) {
+            None
+        } else {
+            self.judge.pick(&q, reply, &asked).await
+        };
+        let settled = settle(&q, jev)
+            .filter(|(i, _, _)| !cannot_undo(&q.text) && !cannot_undo(&q.options[*i]));
+        let Some((choice, confidence, flagged)) = settled else {
+            self.ledger.set_state(sid, "needs_you")?;
+            self.ledger.verdict(sid, "needs_you", &q.text)?;
+            return Ok(None);
+        };
+        let d = Decision {
+            question: q.text.clone(),
+            options: q.options.clone(),
+            choice,
+            confidence,
+            flagged,
+            sent: sending,
+            at: String::new(),
+        };
+        self.ledger.set_state(sid, "decided")?;
+        self.ledger
+            .verdict(sid, "decided", &serde_json::to_string(&d)?)?;
+        let changes = if sending {
+            self.changes_to_send(sid)?
+        } else {
+            String::new()
+        };
+        let draft = join(&changes, &reply_for(&q, choice));
+        if sending {
+            self.ledger.verdict(sid, "nudged", &draft)?;
+        }
+        Ok(Some(Nudge {
+            thread: sid.to_string(),
+            remaining: vec![],
+            draft,
+            send: sending,
+        }))
+    }
+
+    /// Answers you changed since Mimetic last spoke, said as you. Marks them sent.
+    fn changes_to_send(&mut self, sid: &str) -> Result<String> {
+        let vs = self.ledger.verdicts(sid)?;
+        let from = vs
+            .iter()
+            .rposition(|v| v.kind == "change_sent")
+            .map(|i| i + 1)
+            .unwrap_or(0);
+        let lines: Vec<String> = vs[from..]
+            .iter()
+            .filter(|v| v.kind == "change")
+            .map(|v| v.detail.clone())
+            .collect();
+        if lines.is_empty() {
+            return Ok(String::new());
+        }
+        let text = lines.join("\n");
+        self.ledger.verdict(sid, "change_sent", &text)?;
+        Ok(text)
+    }
+
+    /// You changed an answer Mimetic gave for you (the one decided at `at`). It goes to the agent,
+    /// as you, the next time it stops in a chat with sending on.
+    pub fn change_decision(&mut self, sid: &str, at: &str, choice: usize) -> Result<String> {
+        let vs = self.ledger.verdicts(sid)?;
+        let Some(v) = vs.iter().find(|v| v.kind == "decided" && v.at == at) else {
+            anyhow::bail!("that answer wasn't found");
+        };
+        let d: crate::decide::Decision = serde_json::from_str(&v.detail)?;
+        let (Some(was), Some(now)) = (d.options.get(d.choice), d.options.get(choice)) else {
+            anyhow::bail!("no such option");
+        };
+        let line = format!(
+            "Change of plan on \"{}\": go with \"{now}\" instead of \"{was}\".",
+            d.question
+        );
+        self.ledger.verdict(sid, "change", &line)?;
+        Ok(line)
     }
 
     fn expire(&mut self) {
@@ -1057,6 +1179,26 @@ impl Engine {
                 break;
             }
         }
+    }
+}
+
+/// The agent's last message in a transcript.
+fn last_reply(harness: Harness, path: &str) -> Option<String> {
+    let text = std::fs::read_to_string(path).ok()?;
+    transcript::parse(harness, path, &text, 0)
+        .into_iter()
+        .rev()
+        .find_map(|e| match e.kind {
+            EventKind::AssistantMessage { text } => Some(text),
+            _ => None,
+        })
+}
+
+fn join(a: &str, b: &str) -> String {
+    match (a.is_empty(), b.is_empty()) {
+        (true, _) => b.to_string(),
+        (_, true) => a.to_string(),
+        _ => format!("{a}\n\n{b}"),
     }
 }
 

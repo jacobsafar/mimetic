@@ -98,7 +98,75 @@ impl Judge {
     }
 }
 
+impl Judge {
+    /// Jev's pick for a question the agent stopped on: which option the person would most likely
+    /// choose, from what they asked for. None without Jev or when the call fails.
+    pub async fn pick(
+        &self,
+        q: &crate::decide::Question,
+        reply: &str,
+        asked: &[String],
+    ) -> Option<(usize, f64)> {
+        let Judge::Jev(j) = self else { return None };
+        match j.pick(q, reply, asked).await {
+            Ok(p) => p,
+            Err(e) => {
+                eprintln!("mimetic: Jev couldn't decide ({e})");
+                None
+            }
+        }
+    }
+}
+
 impl Jev {
+    async fn pick(
+        &self,
+        q: &crate::decide::Question,
+        reply: &str,
+        asked: &[String],
+    ) -> Result<Option<(usize, f64)>> {
+        let mut criteria = Map::new();
+        for (i, o) in q.options.iter().enumerate() {
+            criteria.insert(format!("option_{}", i + 1), Value::String(o.clone()));
+        }
+        let body = json!({
+            "model": "jev-latest",
+            "state": {
+                "question": q.text,
+                "agent_message": crate::model::clip(reply, 2000),
+                "agent_recommends": q.recommended.map(|i| format!("option_{}", i + 1)),
+                "what_the_person_asked_for": asked,
+            },
+            "questions": {
+                "pick": {"type": "choice", "instructions": "An AI coding agent stopped to ask the person this question. Using only what the person asked for, which option would they most likely pick?", "criteria": criteria}
+            }
+        });
+        let resp = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await?;
+        let status = resp.status();
+        let v: Value = resp.json().await?;
+        if !status.is_success() {
+            bail!("HTTP {status}");
+        }
+        let a = v.pointer("/answers/pick");
+        let i = a
+            .and_then(|a| a.get("choice"))
+            .and_then(Value::as_str)
+            .and_then(|c| c.strip_prefix("option_"))
+            .and_then(|n| n.parse::<usize>().ok())
+            .filter(|n| (1..=q.options.len()).contains(n));
+        let c = a
+            .and_then(|a| a.get("confidence"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
+        Ok(i.map(|i| (i - 1, c)))
+    }
+
     async fn judge(&self, ev: &Event, ctx: &str, open: &[&Todo]) -> Result<Judgement> {
         let mut todo_criteria = Map::new();
         for t in open {

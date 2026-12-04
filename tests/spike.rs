@@ -992,7 +992,8 @@ async fn fake_jev() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) 
                         "relevant": {"type": "choice", "choice": todo, "confidence": 0.9},
                         "proof": {"type": "noul", "noul": 0.1},
                         "answer": {"type": "noul", "noul": if reply { 0.95 } else { 0.05 }},
-                        "keep": {"type": "choice", "choice": "evidence", "confidence": 0.9}
+                        "keep": {"type": "choice", "choice": "evidence", "confidence": 0.9},
+                        "pick": {"type": "choice", "choice": "option_1", "confidence": 0.8}
                     },
                     "usage": {"input_tokens": 100, "output_tokens": 0}
                 }))
@@ -1204,4 +1205,120 @@ async fn a_nudge_is_sent_only_into_a_chat_you_switched_sending_on_for() {
         .unwrap()
         .unwrap();
     assert!(!n.send);
+}
+
+fn asking_chat(dir: &std::path::Path, reply: &str) -> String {
+    let p = dir.join("ask.jsonl");
+    let user = serde_json::json!({"type":"user","sessionId":"ask","cwd":"/Users/you/acme/cafe","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu so it loads fast"}});
+    let agent = serde_json::json!({"type":"assistant","sessionId":"ask","timestamp":"2026-12-02T10:05:00Z","message":{"role":"assistant","content":[{"type":"text","text":reply}]}});
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    p.to_string_lossy().into_owned()
+}
+
+fn stop_in(path: &str) -> serde_json::Value {
+    serde_json::json!({"session_id":"ask","hook_event_name":"Stop","transcript_path":path,"cwd":"/Users/you/acme/cafe","stop_hook_active":false})
+}
+
+#[tokio::test]
+async fn when_the_agent_stops_to_ask_mimetic_answers_for_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "Two ways to cache the menu:\n\n1. Keep it in memory\n2. Put it in SQLite so it survives restarts\n\nWhich would you like? I'd go with 2.",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    // no Jev here: the agent's own pick, flagged
+    assert!(n.send);
+    assert_eq!(
+        n.draft,
+        "Go with option 2: Put it in SQLite so it survives restarts"
+    );
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    let d = &s.threads[0].decisions[0];
+    assert_eq!(d.choice, 1);
+    assert!(d.flagged && d.sent);
+
+    // you change it: it goes to the agent, as you, the next time it stops
+    let line = e.change_decision("ask", &d.at, 0).unwrap();
+    assert!(line.contains("Keep it in memory"), "{line}");
+    let path = asking_chat(dir.path(), "Done: the menu is cached in SQLite.");
+    let n = e
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n.send);
+    assert!(n.draft.starts_with("Change of plan"), "{}", n.draft);
+    // once
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none_or(|n| !n.draft.contains("Change of plan")));
+}
+
+#[tokio::test]
+async fn a_step_that_cant_be_undone_waits_for_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "The cache works and tests pass.\n\nShould I deploy it to production now?",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none(), "nothing is said for you");
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert_eq!(s.threads[0].state, "needs_you");
+    assert!(s.threads[0].why.contains("deploy it to production"));
+}
+
+#[tokio::test]
+async fn with_sending_off_the_answer_is_only_shown() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "The toast stays open now.\n\nShould I also add a test for it?",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(!n.send && n.hook_reply().is_none());
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert!(!s.threads[0].decisions[0].sent);
+}
+
+#[tokio::test]
+async fn jev_picks_what_you_would_say_over_the_agents_own_pick() {
+    let (url, _) = fake_jev().await;
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "Two ways to cache the menu:\n\n1. Keep it in memory\n2. Put it in SQLite\n\nWhich would you like? I'd go with 2.",
+    );
+    let mut e = Engine::new(
+        Ledger::memory().unwrap(),
+        Extractor::Heuristic,
+        Judge::jev("test-key", &url),
+    );
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(n.draft, "Go with option 1: Keep it in memory");
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    let d = &s.threads[0].decisions[0];
+    assert!(!d.flagged && (d.confidence - 0.8).abs() < 1e-9);
 }

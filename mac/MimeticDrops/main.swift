@@ -34,8 +34,16 @@ struct ThreadInfo: Decodable {
     let id: String; let title: String; let app: String; let state: String; let why: String
     let todos: [Todo]; let done: Int; let draft: String?
     let subagents: [String]?
+    let last_event_at: String?
+    let parent: String?
     /// you let Mimetic send its nudge into this chat
     let send: Bool?
+    /// answers Mimetic gave (or would give) when the agent stopped to ask, newest first
+    let decisions: [Decision]?
+}
+struct Decision: Decodable {
+    let question: String; let options: [String]; let choice: Int
+    let confidence: Double; let flagged: Bool; let sent: Bool; let at: String
 }
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
@@ -83,6 +91,16 @@ enum Daemon {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "on": on])
+        _ = try? await session.data(for: req)
+    }
+
+    /// Change an answer Mimetic gave for you; it goes to the agent the next time it stops.
+    static func changeDecision(_ thread: String, at: String, choice: Int) async {
+        guard let u = URL(string: "\(base)/api/decision") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": thread, "at": at, "choice": choice])
         _ = try? await session.data(for: req)
     }
 
@@ -855,7 +873,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let s = state { i.state = s ? .on : .off }
             m.addItem(i)
         }
-        let attached = Set(drops.compactMap(\.attachment).map(\.threadId)).count
+        let attached = Set(watchedIds()).count
         let head = NSMenuItem(title: !daemonUp ? "Starting the watcher…" : attached == 0 ? "No chats watched yet: drag a drop onto one" : attached == 1 ? "Watching 1 chat" : "Watching \(attached) chats", action: nil, keyEquivalent: "")
         head.isEnabled = false
         m.addItem(head)
@@ -867,6 +885,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         item("Show every drop's name", "m", mods: [.command, .option], state: peeking) { [weak self] in self?.togglePeek() }
         m.addItem(.separator())
         item("Open Dashboard", "d", mods: [.command]) { [weak self] in self?.openDashboard(nil) }
+        // chats with no window to drop on: the most recent ones, newest first
+        let recent = threads.values
+            .filter { $0.parent == nil }
+            .sorted { ($0.last_event_at ?? "") > ($1.last_event_at ?? "") }
+            .prefix(12)
+        if !recent.isEmpty {
+            let sub = NSMenu()
+            for t in recent {
+                let a = MenuAction { [weak self] in self?.togglePinned(t.id) }
+                let i = NSMenuItem(title: "\(t.title)  ·  \(t.app)", action: #selector(MenuAction.fire), keyEquivalent: "")
+                i.target = a
+                i.representedObject = a
+                i.state = pinned.contains(t.id) ? .on : .off
+                sub.addItem(i)
+            }
+            let w = NSMenuItem(title: "Watch a chat without a drop", action: nil, keyEquivalent: "")
+            w.submenu = sub
+            m.addItem(w)
+        }
         item("Detach all drops") { [weak self] in self?.detachAll() }
         m.addItem(.separator())
         item("Settings…", ",", mods: [.command]) { [weak self] in self?.openSettings() }
@@ -1085,7 +1122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // a chat already underway: ask once about the to-dos Mimetic has no proof for
         Task { @MainActor [weak self, weak d] in
             guard let self else { return }
-            await Daemon.setWatched(self.drops.compactMap(\.attachment).map(\.threadId))
+            await Daemon.setWatched(self.watchedIds())
             guard let s = await Daemon.state() else { return }
             self.threads = s
             try? await Task.sleep(nanoseconds: 1_500_000_000)
@@ -1151,13 +1188,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 self?.poll()
             }
         }
-        for (title, act, on) in [("Change thread…", change, false), ("Send nudges into this chat", send, sending), ("Detach", detach, false)] {
+        for (title, act, on) in [("Change thread…", change, false), ("Speak for me in this chat", send, sending), ("Detach", detach, false)] {
             let i = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: "")
             i.target = act
             i.representedObject = act
             i.state = on ? .on : .off
             if act === send {
-                i.toolTip = "When the agent stops with to-dos still open, Mimetic sends its nudge as your next message (Claude Code and Codex, through their Stop hook). Off until you turn it on."
+                i.toolTip = "When the agent stops with to-dos still open, or stops to ask you something, Mimetic answers as you (Claude Code and Codex, through their Stop hook). Steps that can't be undone are left to you. Off until you turn it on."
             }
             m.addItem(i)
         }
@@ -1271,7 +1308,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let wasUp = daemonUp
             daemonUp = s != nil
             if let s { threads = s }
-            if s != nil { await Daemon.setWatched(drops.compactMap(\.attachment).map(\.threadId)) }
+            if s != nil { await Daemon.setWatched(watchedIds()) }
             for d in drops where !d.view.metalReady { d.showTone(d.view.tone) }
             for d in drops where !d.dispenser {
                 if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
@@ -1304,9 +1341,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: saving
 
+    /// Chats you watch without a drop on screen (a chat with no window to drop on, like a
+    /// Remote Control session), picked from the menu bar.
+    var pinned: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "pinned") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "pinned") }
+    }
+
+    /// Every chat Mimetic watches: the ones with a drop, and the ones you picked from the menu.
+    func watchedIds() -> [String] {
+        var ids = drops.compactMap(\.attachment).map(\.threadId)
+        for p in pinned where !ids.contains(p) { ids.append(p) }
+        return ids
+    }
+
+    func togglePinned(_ id: String) {
+        var p = pinned
+        if let i = p.firstIndex(of: id) { p.remove(at: i) } else { p.append(id) }
+        pinned = p
+        save()
+        rebuildMenu()
+    }
+
     func save() {
         let list = drops.compactMap(\.attachment)
-        let ids = list.map(\.threadId)
+        let ids = watchedIds()
         Task { await Daemon.setWatched(ids) }
         if let data = try? JSONEncoder().encode(list) { try? data.write(to: savePath) }
         writeStatus()
@@ -1347,6 +1406,36 @@ struct Card: View {
     @State private var marked: [Int64: String] = [:]
     @State private var showDone = false
     @State private var answered: Set<Int64> = []
+    @State private var changed: [String: Int] = [:]
+
+    /// One answer Mimetic gave for you. Pick another option to change it.
+    func decisionRow(_ t: ThreadInfo, _ d: Decision) -> some View {
+        let now = changed[d.at] ?? d.choice
+        return VStack(alignment: .leading, spacing: 4) {
+            Text(d.question).font(.callout).fixedSize(horizontal: false, vertical: true)
+            ForEach(Array(d.options.enumerated()), id: \.offset) { i, o in
+                Button {
+                    guard i != now else { return }
+                    changed[d.at] = i
+                    Task { await Daemon.changeDecision(t.id, at: d.at, choice: i) }
+                } label: {
+                    HStack(alignment: .top, spacing: 6) {
+                        Image(systemName: i == now ? "largecircle.fill.circle" : "circle")
+                            .foregroundColor(i == now ? .accentColor : .secondary)
+                        Text(o).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    }
+                }
+                .buttonStyle(.plain)
+            }
+            Text(changed[d.at] != nil ? "Changed. Mimetic tells the agent, as you, the next time it stops."
+                 : d.flagged ? "Jev wasn't sure, so this is the agent's own pick (or the easiest to undo)."
+                 : "Jev picked this (\(Int(d.confidence * 100))% sure).\(d.sent ? "" : " Not sent: sending is off for this chat.")")
+                .font(.caption2).foregroundColor(d.flagged && changed[d.at] == nil ? .orange : .secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
 
     /// A to-do Mimetic has no proof for and you haven't answered: open, or only claimed.
     func unsure(_ x: Todo) -> Bool { !x.byYou && x.status != "done" && !answered.contains(x.id) }
@@ -1443,13 +1532,18 @@ struct Card: View {
                         }
                     }
                 }
+                if let ds = t.decisions, !ds.isEmpty {
+                    Text("DECIDED FOR YOU · TAP ANOTHER OPTION TO CHANGE IT").font(.caption2).foregroundColor(.secondary)
+                    ForEach(Array(ds.prefix(3)), id: \.at) { d in decisionRow(t, d) }
+                }
                 if let draft = t.draft, t.state != "done" {
-                    Text("WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)
+                    Text(t.send == true ? "SAYS AS YOU WHEN THE AGENT STOPS" : "WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)
                     Text(draft).font(.system(.callout, design: .monospaced))
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(8)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
-                    Text("Only drafted. Phase 1 never sends.").font(.caption2).foregroundColor(.secondary)
+                    Text(t.send == true ? "Sending is on for this chat (right-click the drop to turn it off)." : "Only drafted. Right-click the drop > Speak for me in this chat to send it.")
+                        .font(.caption2).foregroundColor(.secondary)
                 }
             } else {
                 Text(up ? "This thread hasn't been active in the last 30 days." : "The watcher is starting. Try again in a moment.")
