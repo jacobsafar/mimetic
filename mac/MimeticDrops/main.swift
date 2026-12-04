@@ -438,10 +438,11 @@ final class Label {
         bg.layer?.cornerRadius = 7
         bg.layer?.masksToBounds = true
         text.font = .systemFont(ofSize: 12, weight: .medium)
-        text.textColor = .white
+        // the material turns light in light mode, so the text follows the appearance too
+        text.textColor = .labelColor
         text.lineBreakMode = .byTruncatingTail
         sub.font = .systemFont(ofSize: 10.5)
-        sub.textColor = NSColor.white.withAlphaComponent(0.6)
+        sub.textColor = .secondaryLabelColor
         let stack = NSStackView(views: [text, sub])
         stack.orientation = .vertical
         stack.alignment = .leading
