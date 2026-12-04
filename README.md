@@ -101,7 +101,9 @@ mimetic reset --yes      # clear the ledger
 
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md). Security issues: [SECURITY.md](SECURITY.md).
+Bug reports, fixes and test cases are welcome; ideas start in
+[Discussions](https://github.com/jacobsafar/mimetic/discussions). See [CONTRIBUTING.md](CONTRIBUTING.md)
+and, for coding agents, [AGENTS.md](AGENTS.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License
 

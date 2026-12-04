@@ -1,0 +1,91 @@
+name: Bug report
+description: Something Mimetic got wrong, a crash, or a regression.
+title: "[Bug]: "
+labels:
+  - bug
+  - needs-triage
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Search existing issues first and keep the report to one problem.
+        Ideas go in [Discussions](https://github.com/jacobsafar/mimetic/discussions/categories/ideas).
+        **Don't paste private chat text, keys or real paths.** Mimetic's logs can contain text from your chats.
+
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: Before submitting
+      options:
+        - label: I searched existing issues and didn't find a duplicate.
+          required: true
+        - label: I removed private text, keys and personal paths from what I paste.
+          required: true
+
+  - type: dropdown
+    id: area
+    attributes:
+      label: Area
+      options:
+        - To-dos (found something that isn't one, or missed one)
+        - Proof (checked off wrongly, or never checked off)
+        - Drops (attaching, following the chat, picker)
+        - Dashboard
+        - AI judge or sign-in
+        - Reading a harness (Claude Code, Codex, T3 Code)
+        - Install, build or packaging
+        - Docs
+        - Not sure
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. Drag a drop onto a T3 Code thread
+        2. In that thread, ask "build to my phone"
+        3. The agent runs xcodebuild and it fails
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: Expected
+    validations:
+      required: true
+
+  - type: textarea
+    id: actual
+    attributes:
+      label: Actual
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Mimetic version or commit
+      placeholder: 0.1.0, or main @ abc1234
+
+  - type: input
+    id: environment
+    attributes:
+      label: Environment
+      placeholder: macOS 15.3, Claude Code 2.x, T3 Code 1.x, judge on (Claude)
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs
+      description: The relevant lines from ~/Library/Logs/mimetic.log only, with private text removed.
+      render: shell
+
+  - type: upload
+    id: attachments
+    attributes:
+      label: Screenshots or recordings
+    validations:
+      required: false

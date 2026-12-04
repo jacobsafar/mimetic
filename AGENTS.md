@@ -1,0 +1,46 @@
+# Mimetic
+
+Mimetic is an overwatcher for AI coding threads on a Mac. It reads Claude Code, Codex and T3 Code
+threads, turns the person's own words into to-dos, checks each off only with proof, and drafts what
+they'd say when an agent stops early. A Rust watcher (`src/`) does the work; a Swift menu-bar app
+(`mac/`) puts liquid-metal drops on chats; `ui/` is the dashboard.
+
+This file is for coding agents working on Mimetic (and for people, too). `CLAUDE.md` points here.
+
+## What we never compromise on
+
+1. **Read-only.** Mimetic never types into a chat, never adds to an agent's context, and never
+   writes another app's data. T3 Code's database is opened with `mode=ro`. Keep it that way.
+2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge, and
+   then only through their own Claude Code or Codex CLI. No telemetry. No keys or tokens handled
+   by Mimetic for sign-in; API keys, if any, live in the Keychain.
+3. **Proof, not claims.** "Done" needs a passing check the agent ran (build, test, install, PR).
+   An agent saying so is only "claimed". Don't loosen this to make a demo look better.
+4. **Your words only.** To-dos come from what the person typed, never from pasted output, agent
+   briefs or coordinator relays.
+5. **Small and obvious.** Prefer the smallest change that makes the right behavior unsurprising.
+   No new machinery because it looks impressive.
+
+## The ways to hurt the person you're working for
+
+- **Writing to their real ledger or transcripts.** Develop with `MIMETIC_DB=/tmp/mimetic-dev.db`
+  and `MIMETIC_PORT=7458`. Never edit `~/.claude`, `~/.codex` or `~/.t3`.
+- **Killing by pattern.** Don't `pkill -f mimetic`: the person's own Mimetic is running. Stop only
+  the process you started.
+- **Committing their data.** Never commit real transcripts, ledgers, logs, paths with a real user
+  name, team IDs or keys. Fixtures are made up (`/Users/you/acme/...`).
+
+## Verifying
+
+- `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `cargo test`. Add a test for any change
+  to extraction (`src/extract.rs`), proof rules (`src/triage.rs`) or the engine (`tests/spike.rs`):
+  a case that fails before your fix.
+- The Mac app builds only on macOS: `mac/package.sh`. For a change in `mac/` or `ui/`, run the app
+  and look at it; include screenshots in the PR.
+
+## Pull requests
+
+- Never open a PR unless the person you're working for asks you to.
+- One problem per PR. Use a conventional title in plain words, e.g. `fix(drops): drop follows the
+  row when the sidebar scrolls`.
+- Fill in the PR template. End with the model and harness that did the work.

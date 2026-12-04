@@ -1,0 +1,15 @@
+"area: watcher":
+  - changed-files:
+      - any-glob-to-any-file: ["src/**", "tests/**", "Cargo.*"]
+"area: mac app":
+  - changed-files:
+      - any-glob-to-any-file: ["mac/**"]
+"area: dashboard":
+  - changed-files:
+      - any-glob-to-any-file: ["ui/**"]
+"docs":
+  - changed-files:
+      - any-glob-to-any-file: ["*.md", "docs/**"]
+"ci":
+  - changed-files:
+      - any-glob-to-any-file: [".github/**"]
