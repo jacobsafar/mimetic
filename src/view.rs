@@ -48,6 +48,9 @@ pub struct ThreadView {
     pub subagents: Vec<String>,
     /// you let Mimetic send its nudge into this chat
     pub send: bool,
+    /// "Decided for you": answers Mimetic gave (or would give) when the agent stopped to ask,
+    /// newest first; each can be changed
+    pub decisions: Vec<crate::decide::Decision>,
 }
 
 /// Threads quiet for longer than `days` are left out. With `all` false, only the threads you
@@ -116,28 +119,41 @@ fn view(
         .iter()
         .find(|s| s.kind == "tool_result")
         .is_some_and(|s| s.verdict == "failed");
-    let (state, why) =
-        if t.todos.iter().any(|x| x.status != "dropped") && open.is_empty() || t.state == "done" {
-            ("done", "Every to-do has proof.".to_string())
-        } else if last_failed && idle > 60 {
-            (
-                "failing",
-                "The last command failed and nothing has run since.".to_string(),
-            )
-        } else if t.state == "would_nudge" {
-            (
-                "speaking",
-                format!(
-                    "The agent stopped with {} to-do{} open. Mimetic would speak up.",
-                    open.len(),
-                    if open.len() == 1 { "" } else { "s" }
-                ),
-            )
-        } else if idle <= 600 {
-            ("working", "Active in the last 10 minutes.".to_string())
-        } else {
-            ("paused", format!("Quiet for {}.", ago(idle)))
-        };
+    let (state, why) = if t.state == "needs_you" {
+        (
+            "needs_you",
+            format!(
+                "The agent is asking about a step that can't be undone, so it's yours: {}",
+                t.verdicts
+                    .iter()
+                    .rev()
+                    .find(|v| v.kind == "needs_you")
+                    .map(|v| v.detail.as_str())
+                    .unwrap_or("")
+            ),
+        )
+    } else if t.todos.iter().any(|x| x.status != "dropped") && open.is_empty() || t.state == "done"
+    {
+        ("done", "Every to-do has proof.".to_string())
+    } else if last_failed && idle > 60 {
+        (
+            "failing",
+            "The last command failed and nothing has run since.".to_string(),
+        )
+    } else if t.state == "would_nudge" {
+        (
+            "speaking",
+            format!(
+                "The agent stopped with {} to-do{} open. Mimetic would speak up.",
+                open.len(),
+                if open.len() == 1 { "" } else { "s" }
+            ),
+        )
+    } else if idle <= 600 {
+        ("working", "Active in the last 10 minutes.".to_string())
+    } else {
+        ("paused", format!("Quiet for {}.", ago(idle)))
+    };
     let cwd = t.cwd.clone().unwrap_or_default();
     let app = if t3.is_some() || cwd.contains("/.t3/") {
         "T3 Code"
@@ -172,9 +188,23 @@ fn view(
     } else {
         t.origin.clone()
     };
+    let decisions = t
+        .verdicts
+        .iter()
+        .rev()
+        .filter(|v| v.kind == "decided")
+        .filter_map(|v| {
+            let mut d: crate::decide::Decision = serde_json::from_str(&v.detail).ok()?;
+            d.at = v.at.clone();
+            Some(d)
+        })
+        .take(20)
+        .collect();
     ThreadView {
+        decisions,
         events: counts.get(&t.id).copied().unwrap_or(0),
-        draft: if open.is_empty() {
+        // once the agent is answered for you, the to-do nudge waits for its next stop
+        draft: if open.is_empty() || t.state == "decided" {
             None
         } else {
             Some(draft_for(&open))

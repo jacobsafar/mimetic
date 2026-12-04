@@ -11,8 +11,9 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
 
 1. **Read-only by default.** Mimetic never types into a chat and never writes another app's data.
    T3 Code's database is opened with `mode=ro`. The one exception is opt-in, per chat: with
-   "Send nudges into this chat" on, Mimetic's Stop hook returns the nudge as the agent's next
-   instruction, and never right after a nudge (`stop_hook_active`). Nothing else is sent.
+   "Speak for me in this chat" on, Mimetic's Stop hook returns your next message (the nudge, or
+   the answer to the agent's question), never right after Mimetic spoke (`stop_hook_active`), and
+   never for a step that can't be undone (`decide::cannot_undo`). Nothing else is sent.
 2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge
    (then only through their own Claude Code or Codex CLI) or adds a TypeSafe key for Jev (then
    only the chats they attached a drop to). No telemetry. No keys or tokens handled

@@ -517,6 +517,15 @@ impl Ledger {
         Ok(())
     }
 
+    /// Rewrite one verdict, named by its thread, kind and time (an answer you changed).
+    pub fn rewrite_verdict(&self, thread: &str, kind: &str, at: &str, detail: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE verdicts SET detail=?4 WHERE thread_id=?1 AND kind=?2 AND at=?3",
+            params![thread, kind, at, detail],
+        )?;
+        Ok(())
+    }
+
     pub fn offset(&self, path: &str) -> Result<(u64, u64)> {
         Ok(self
             .db

@@ -149,6 +149,7 @@ async fn daemon(watch: bool) -> Result<()> {
         .route("/api/match", post(api_match))
         .route("/api/watched", post(api_watched))
         .route("/api/send", post(api_send))
+        .route("/api/decision", post(api_decision))
         .route(
             "/api/providers",
             get(|| async { Json(mimetic::judge_cli::status().await) }).post(api_save_providers),
@@ -258,6 +259,22 @@ async fn api_send(State(s): State<Shared>, Json(r): Json<Send>) -> Json<Value> {
     let e = s.lock().await;
     match e.ledger.set_sending(&r.id, r.on) {
         Ok(()) => Json(json!({"id": r.id, "send": r.on})),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Change {
+    id: String,
+    at: String,
+    choice: usize,
+}
+
+/// Change an answer Mimetic gave for you; the change goes to the agent the next time it stops.
+async fn api_decision(State(s): State<Shared>, Json(r): Json<Change>) -> Json<Value> {
+    let mut e = s.lock().await;
+    match e.change_decision(&r.id, &r.at, r.choice) {
+        Ok(line) => Json(json!({"queued": line})),
         Err(err) => Json(json!({"error": err.to_string()})),
     }
 }

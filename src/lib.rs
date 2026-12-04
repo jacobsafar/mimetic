@@ -1,4 +1,5 @@
 //! Mimetic, phase 1: a read-only overwatcher for AI coding threads.
+pub mod decide;
 pub mod engine;
 pub mod extract;
 pub mod hooks;
