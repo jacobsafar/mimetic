@@ -1502,3 +1502,32 @@ async fn a_new_message_after_done_reopens_the_chat_until_the_next_stop() {
     e.on_stop(id).unwrap();
     assert_eq!(state(&e), "done");
 }
+
+#[tokio::test]
+async fn mimetics_own_nudge_coming_back_is_not_your_words() {
+    let mut e = engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("5f1c2b7e-claude-sample.jsonl");
+    let text = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    let echo = serde_json::json!({"type":"user","sessionId":"5f1c2b7e-claude-sample","timestamp":"2026-12-02T11:00:00Z","message":{"role":"user","content":"Stop hook feedback:\ndid these get done?\n- add a dark mode toggle to settings (I said: \"add a dark mode toggle to settings\")\nif not, can you finish them?"}});
+    std::fs::write(&path, format!("{text}{echo}\n")).unwrap();
+    e.ingest_file(Harness::Claude, path.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = "5f1c2b7e-claude-sample";
+    assert!(
+        e.ledger
+            .todos(id)
+            .unwrap()
+            .iter()
+            .all(|t| !t.text.to_lowercase().contains("dark mode")),
+        "the nudge became a to-do"
+    );
+    assert!(
+        e.ledger
+            .prompts(id)
+            .unwrap()
+            .iter()
+            .all(|p| !p.contains("Stop hook"))
+    );
+}
