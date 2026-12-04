@@ -121,7 +121,6 @@ async fn daemon(watch: bool) -> Result<()> {
                 "mimetic: the judge asks {} (your own sign-ins)",
                 names.join(", then ")
             );
-            tokio::spawn(reviews(shared.clone()));
         }
     }
     let app = Router::new()
@@ -176,6 +175,51 @@ async fn on_hook(
     let Some(harness) = Harness::parse(&h) else {
         return Json(json!({"error": "unknown harness"}));
     };
+    // at a stop in a watched chat, the judge checks it first (the only time it's asked), so the
+    // nudge is decided on its answer
+    let stop = body.get("hook_event_name").and_then(Value::as_str) == Some("Stop");
+    let again = body
+        .get("stop_hook_active")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let sid = body
+        .get("session_id")
+        .and_then(Value::as_str)
+        .unwrap_or("")
+        .to_string();
+    if stop && !again && !sid.is_empty() && mimetic::judge_cli::judge_on().is_some() {
+        let due = {
+            let mut e = s.lock().await;
+            if let Err(err) = e.read_hook(harness, &body).await {
+                eprintln!("mimetic: hook error: {err:#}");
+            }
+            e.due_for_review(&sid)
+        };
+        for id in due {
+            let t = std::time::Duration::from_secs(JUDGE_AT_STOP);
+            match tokio::time::timeout(t, review(&s, &id)).await {
+                Ok(Ok(n)) => eprintln!(
+                    "mimetic: the judge checked {} at a stop: {n} to-dos changed",
+                    short(&id)
+                ),
+                Ok(Err(err)) => {
+                    eprintln!("mimetic: the judge couldn't check {}: {err:#}", short(&id));
+                    let mut e = s.lock().await;
+                    // ask again at the next stop
+                    e.reviewed.remove(&id);
+                    let _ = e.ledger.verdict(&id, "unchecked", &format!("{err:#}"));
+                }
+                Err(_) => {
+                    eprintln!("mimetic: the judge took too long on {}", short(&id));
+                    let mut e = s.lock().await;
+                    e.reviewed.remove(&id);
+                    let _ = e
+                        .ledger
+                        .verdict(&id, "unchecked", "the judge took too long");
+                }
+            }
+        }
+    }
     let mut e = s.lock().await;
     match e.on_hook(harness, &body).await {
         Ok(Some(n)) => {
@@ -455,39 +499,6 @@ async fn review(s: &Shared, id: &str) -> Result<usize> {
     Ok(changed + s.lock().await.apply_review(id, &ids, &answer, by)?)
 }
 
-/// Watched chats get judged when something new happened in them, at most every 2 minutes each.
-async fn reviews(s: Shared) {
-    let mut last: std::collections::HashMap<String, (u64, std::time::Instant)> = Default::default();
-    loop {
-        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
-        let due: Vec<(String, u64)> = {
-            let e = s.lock().await;
-            // your chats and their sub-agents
-            let watched = e.watched_all();
-            watched
-                .into_iter()
-                .filter_map(|id| {
-                    let mark = e.seen.get(&id).and_then(|q| q.back()).map(|x| x.line)?;
-                    match last.get(&id) {
-                        Some((m, at)) if *m == mark || at.elapsed().as_secs() < 120 => None,
-                        _ => Some((id, mark)),
-                    }
-                })
-                .collect()
-        };
-        for (id, mark) in due {
-            last.insert(id.clone(), (mark, std::time::Instant::now()));
-            match review(&s, &id).await {
-                Ok(n) => eprintln!(
-                    "mimetic: the judge checked {}: {n} to-dos changed",
-                    short(&id)
-                ),
-                Err(err) => eprintln!("mimetic: the judge couldn't check {}: {err:#}", short(&id)),
-            }
-        }
-    }
-}
-
 async fn t3_titles(shared: Shared) {
     loop {
         let map = tokio::task::spawn_blocking(mimetic::t3::load)
@@ -664,8 +675,11 @@ fn spawn_watcher(shared: Shared) -> Result<()> {
 }
 
 /// How long a Stop hook waits for the daemon, in seconds: under the hook's own timeout.
-const STOP_WAIT: u64 = 8;
-const _: () = assert!(STOP_WAIT < mimetic::hooks::HOOK_TIMEOUT);
+const STOP_WAIT: u64 = 80;
+const _: () = assert!(STOP_WAIT < mimetic::hooks::STOP_HOOK_TIMEOUT);
+/// How long the judge may take at a stop before the agent is let go unchecked.
+const JUDGE_AT_STOP: u64 = 70;
+const _: () = assert!(JUDGE_AT_STOP < STOP_WAIT);
 
 /// Never fails: if the daemon is down, the hook is a no-op. It waits for the daemon only at a
 /// Stop, where the answer can be a nudge you let Mimetic send into that chat.

@@ -65,7 +65,11 @@ and Codex so it hears the moment an agent stops.
   The judge also sees what the agent did right after each older ask, so work finished early in a
   long chat still counts. When you drop on a chat that's already going, the drop asks you
   about anything it can't see proof for. With the judge on, Claude or
-  Codex reviews each watched chat after it changes and can also mark an item as not a to-do.
+  Codex checks a watched chat when its agent stops, and only when there's open work and something
+  new since its last look (it's sent only what's new). The Stop hook waits for that answer, up to
+  about a minute, so the nudge is decided on it; if the judge fails or is slow, the agent stops as
+  usual and the chat shows as unchecked. It can also mark an item as not a to-do. After updating,
+  click **Connect Claude Code and Codex** in Settings once so the Stop hook gets the longer wait.
 - **Jev, if you add a TypeSafe key.** With a key in Settings (kept in your Keychain), TypeSafe's
   Jev decides for every event in the chats you attached a drop to: which to-do it's about, and
   whether it's proof or the answer you asked for. It reads each attached chat once from the start,
