@@ -636,6 +636,8 @@ final class Drop {
     /// a row search is running in the background
     var finding = false
     var lastCheck = Date.distantPast
+    /// why the drop is hidden right now, for app-status.json
+    var why = ""
     let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
     let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
     var attachment: Attachment?
@@ -1005,7 +1007,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     var pinNote = ""
     func writeStatus() {
         let list: [[String: Any]] = drops.filter { !$0.dispenser }.map { d in
-            ["title": d.attachment?.title ?? "", "pinned_to_row": d.attachment?.anchorText != nil, "row": d.attachment?.anchorText ?? "", "following_now": d.anchor != nil]
+            ["title": d.attachment?.title ?? "", "pinned_to_row": d.attachment?.anchorText != nil, "row": d.attachment?.anchorText ?? "", "following_now": d.anchor != nil, "hidden_because": d.why]
         }
         let o: [String: Any] = ["accessibility": AXIsProcessTrusted(), "last_pin": pinNote, "drops": list, "at": ISO8601DateFormatter().string(from: Date())]
         if let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) {
@@ -1107,7 +1109,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 d.finding = false
                 guard d.attachment?.threadId == a.threadId else { return }
                 guard let (row, t) = found, let f = axFrame(row) else {
-                    if a.anchorText == nil { self.pinNote = "Looked for the row \"\(text)\" in \(a.owner) (\(ms) ms), not found yet" ; self.writeStatus() }
+                    self.pinNote = "Looked for the row \"\(text)\" in \(a.owner) (\(ms) ms), not in sight yet"
+                    self.writeStatus()
                     return
                 }
                 d.anchor = row
@@ -1141,8 +1144,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let a = d.attachment, !d.view.dragging else { continue }
             guard on, let w = wins.first(where: { $0.number == a.window }) else {
                 d.panel.orderOut(nil)
+                d.why = on ? "\(a.owner)'s window isn't on screen" : "drops are off"
                 continue
             }
+            d.why = ""
             var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
             // on a chat row: follow the row, and hide while it's scrolled out of sight
             // no row yet (dropped beside it, or saved before rows were tracked), or the row was rebuilt

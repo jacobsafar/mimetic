@@ -420,7 +420,7 @@ impl Engine {
                 .ledger
                 .verdicts(thread)?
                 .iter()
-                .any(|v| v.kind == "brief_read")
+                .any(|v| v.kind == BRIEF_READ)
         {
             return Ok(None);
         }
@@ -476,7 +476,7 @@ impl Engine {
         }
         self.ledger.verdict(
             thread,
-            "brief_read",
+            BRIEF_READ,
             &format!("{judge} kept {} deliverables from the brief", wanted.len()),
         )?;
         Ok(changed)
@@ -771,8 +771,13 @@ fn intern(s: &str) -> &'static str {
     NAMES.iter().find(|n| **n == s).copied().unwrap_or("other")
 }
 
+/// Bumped when the question changes, so every brief is read again once.
+const BRIEF_READ: &str = "brief_read_2";
+
 const BRIEF_PROMPT: &str = "Below is a brief one AI agent wrote for a sub-agent, and the to-do list guessed from it by matching words. \
 List only the work the sub-agent must deliver: things that will exist or be true when it is finished (a file written, a feature added, art drawn, a test passing, a result reported). \
+Leave out reporting back (\"report the paths\", \"reply with\", \"confirm it compiles\"): that is how every sub-agent ends, not work. \
+When one item covers others (\"draw the eight cloth forms\" covers \"Ribbon\"), keep only the one that covers them. \
 Leave out rules and constraints on how to work (which folder, simulator or tools to use, what not to touch, style or tone), reading lists, file names on their own, background and examples. \
 When an item on the current list is a deliverable, copy its text exactly. Otherwise write each deliverable in under 14 words, starting with a verb. At most 12 items.
 Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a materials array to each build\"]
