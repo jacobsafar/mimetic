@@ -62,6 +62,10 @@ impl Ledger {
     fn init(db: Connection) -> Result<Self> {
         db.execute_batch(
             "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT, line INTEGER NOT NULL,
+               kind TEXT NOT NULL, text TEXT NOT NULL, verdict TEXT NOT NULL, todo INTEGER);
+             CREATE INDEX IF NOT EXISTS seen_thread ON seen(thread_id, id);
              CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, harness TEXT NOT NULL, cwd TEXT, transcript TEXT,
                state TEXT NOT NULL DEFAULT 'working', last_event_at TEXT);
              CREATE TABLE IF NOT EXISTS prompts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL,
@@ -133,6 +137,65 @@ impl Ledger {
         } else {
             Some(self.db.last_insert_rowid())
         })
+    }
+
+    /// Once per ledger: drop to-dos today's extractor wouldn't find in their prompt (pasted output,
+    /// story lines) and evidence today's rules wouldn't accept. `reextract` is false when to-dos
+    /// came from a model, whose picks a heuristic shouldn't second-guess.
+    pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
+        let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v >= 2 {
+            return Ok((0, 0));
+        }
+        let rows: Vec<(i64, Option<String>, String, String, String)> = {
+            let mut st = self.db.prepare(
+                "SELECT t.id, p.text, t.text, t.status, t.evidence FROM todos t LEFT JOIN prompts p ON p.id=t.prompt_id",
+            )?;
+            st.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let (mut dropped, mut reopened) = (0, 0);
+        let tx = self.db.unchecked_transaction()?;
+        for (id, prompt, text, status, ev) in rows {
+            if reextract
+                && let Some(p) = prompt
+                && (crate::transcript::is_relayed(p.trim())
+                    || !crate::extract::heuristic(&p, &[])
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&text)))
+            {
+                tx.execute("DELETE FROM todos WHERE id=?1", [id])?;
+                dropped += 1;
+                continue;
+            }
+            if status != "claimed" && status != "done" {
+                continue;
+            }
+            let list: Vec<Evidence> = serde_json::from_str(&ev).unwrap_or_default();
+            let kept: Vec<Evidence> = list
+                .into_iter()
+                .filter(|e| crate::triage::still_proof(&text, &e.note))
+                .collect();
+            let next = if kept.iter().any(|e| !e.note.starts_with("claimed: ")) {
+                "done"
+            } else if !kept.is_empty() {
+                "claimed"
+            } else {
+                "open"
+            };
+            if next != status {
+                reopened += 1;
+            }
+            tx.execute(
+                "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
+                params![id, next, serde_json::to_string(&kept)?],
+            )?;
+        }
+        tx.execute_batch("PRAGMA user_version=2")?;
+        tx.commit()?;
+        Ok((dropped, reopened))
     }
 
     pub fn add_todo(&self, thread: &str, prompt_id: Option<i64>, text: &str) -> Result<i64> {
@@ -277,6 +340,66 @@ impl Ledger {
             .db
             .prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
         let rows = st.query_map([thread], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The "What Mimetic saw" window, kept so a restart doesn't empty it. Capped per thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_seen(
+        &self,
+        thread: &str,
+        at: Option<&str>,
+        line: u64,
+        kind: &str,
+        text: &str,
+        verdict: &str,
+        todo: Option<i64>,
+        cap: usize,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO seen(thread_id, at, line, kind, text, verdict, todo) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![thread, at, line as i64, kind, text, verdict, todo],
+        )?;
+        let id = self.db.last_insert_rowid();
+        // trim now and then, not on every insert
+        if id % 50 == 0 {
+            self.db.execute(
+                "DELETE FROM seen WHERE thread_id=?1 AND id <= (SELECT id FROM seen WHERE thread_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![thread, cap as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// (thread, at, line, kind, text, verdict, todo), oldest first.
+    #[allow(clippy::type_complexity)]
+    pub fn seen(
+        &self,
+    ) -> Result<
+        Vec<(
+            String,
+            Option<String>,
+            u64,
+            String,
+            String,
+            String,
+            Option<i64>,
+        )>,
+    > {
+        let mut st = self.db.prepare(
+            "SELECT thread_id, at, line, kind, text, verdict, todo FROM seen ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 

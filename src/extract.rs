@@ -168,7 +168,7 @@ pub fn heuristic(prompt: &str, existing: &[String]) -> Vec<String> {
     let push = |item: String, out: &mut Vec<String>| {
         let item = capitalize(
             clip_words(&item, 18)
-                .trim_end_matches(['.', '!', ';', ','])
+                .trim_end_matches(['.', '!', ';', ',', ':'])
                 .trim(),
         );
         if item.chars().count() < 4 {
@@ -185,6 +185,7 @@ pub fn heuristic(prompt: &str, existing: &[String]) -> Vec<String> {
             || line.starts_with("```")
             || line.starts_with('>')
             || line.starts_with('#')
+            || pasted(line)
         {
             after_ask = false;
             continue;
@@ -473,6 +474,34 @@ fn ask(s: &str) -> Option<String> {
     Some(ask.to_string())
 }
 
+/// Text you pasted rather than wrote: tool and git output, an agent's formatted reply, ids.
+/// None of it is an ask, even when it starts with a verb ("create mode 100644 ...").
+fn pasted(line: &str) -> bool {
+    let l = line.to_lowercase();
+    [
+        "mode 100644",
+        "mode 100755",
+        "file changed",
+        "files changed",
+        "insertion(+",
+        "insertions(+",
+        "deletion(-",
+        "deletions(-",
+        "**",
+        "→",
+        "taskid",
+        "exit code",
+    ]
+    .iter()
+    .any(|p| l.contains(p))
+        || line.starts_with(['$', '%', '|', '[', '{', '<'])
+        || line.contains(" | ")
+        || l.starts_with("error")
+        || l.starts_with("warning")
+        // ids, paths and urls: one long unbroken token
+        || line.split_whitespace().any(|w| w.chars().count() > 40)
+}
+
 fn is_list(s: &str) -> bool {
     let items: Vec<&str> = s.split(',').collect();
     items.len() >= 3 && items.iter().all(|i| i.split_whitespace().count() <= 7)
@@ -564,6 +593,31 @@ mod tests {
                 "Delete the jest config"
             ]
         );
+    }
+
+    #[test]
+    fn pasted_output_and_formatted_text_are_not_todos() {
+        let t = heuristic(
+            "create mode 100644 firebase.json\n create mode 100644 Sources/App/CloudSetup.swift\n 3 files changed, 40 insertions(+)",
+            &[],
+        );
+        assert!(t.is_empty(), "{t:?}");
+        let t = heuristic(
+            "- **Build the rose arbor** (timber, iron)\n- Young Tom is holding the ladder\n- The nails\n- Very nearly still → iron",
+            &[],
+        );
+        assert!(t.is_empty(), "{t:?}");
+        let t = heuristic(
+            "Use task_status with taskId node:delegated-task:command%3Amcp%3Acc29c1b5-13ea-4d0c-b9b4 to read the result",
+            &[],
+        );
+        assert!(t.is_empty(), "{t:?}");
+        // your own words around a paste still count
+        let t = heuristic(
+            "fix this:\nerror: cannot find type 'Plant'\nthen build to my phone",
+            &[],
+        );
+        assert_eq!(t, vec!["Fix this", "Build to my phone"]);
     }
 
     #[test]

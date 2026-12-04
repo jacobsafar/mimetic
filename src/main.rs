@@ -180,7 +180,8 @@ async fn threads(State(s): State<Shared>) -> Json<Value> {
 #[derive(serde::Deserialize)]
 struct StateQuery {
     days: Option<i64>,
-    all: Option<bool>,
+    /// true / 1 / yes
+    all: Option<String>,
 }
 
 async fn api_state(
@@ -188,7 +189,13 @@ async fn api_state(
     axum::extract::Query(q): axum::extract::Query<StateQuery>,
 ) -> Json<Value> {
     let e = s.lock().await;
-    match mimetic::view::state(&e, q.days.unwrap_or(7), q.all.unwrap_or(false)) {
+    match mimetic::view::state(
+        &e,
+        q.days.unwrap_or(7),
+        q.all
+            .as_deref()
+            .is_some_and(|a| matches!(a, "true" | "1" | "yes")),
+    ) {
         Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
         Err(err) => Json(json!({"error": err.to_string()})),
     }

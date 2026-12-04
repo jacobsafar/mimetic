@@ -337,3 +337,58 @@ fn coordinator_notes_are_relayed_not_yours() {
     ));
     assert!(!mimetic::transcript::is_relayed("Fix the export button"));
 }
+
+#[tokio::test]
+async fn an_old_ledger_is_rechecked_and_the_feed_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        let pid = l
+            .add_prompt(
+                "t",
+                "create mode 100644 firebase.json\nbuild to my phone",
+                &at,
+            )
+            .unwrap();
+        l.add_todo("t", pid, "Create mode 100644 firebase.json")
+            .unwrap();
+        let keep = l.add_todo("t", pid, "Build to my phone").unwrap();
+        l.mark(
+            keep,
+            "claimed",
+            Some(mimetic::ledger::Evidence {
+                note: "claimed: plants are just money".into(),
+                at: at.clone(),
+            }),
+        )
+        .unwrap();
+        l.add_seen(
+            "t",
+            None,
+            1,
+            "user_prompt",
+            "build to my phone",
+            "to-dos",
+            None,
+            200,
+        )
+        .unwrap();
+    }
+    let e = Engine::new(
+        Ledger::open(&db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    );
+    let todos = e.ledger.todos("t").unwrap();
+    assert_eq!(todos.len(), 1, "{todos:?}");
+    assert_eq!(
+        (todos[0].text.as_str(), todos[0].status.as_str()),
+        ("Build to my phone", "open")
+    );
+    assert_eq!(e.seen["t"][0].verdict, "to-dos");
+}

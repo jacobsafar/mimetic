@@ -162,9 +162,92 @@ pub fn kind_name(k: &EventKind) -> &'static str {
 }
 
 const STOP: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "have", "your",
-    "make", "sure", "keep", "add", "added", "adding", "all", "are", "can", "you", "use", "using",
-    "now", "also", "them", "they", "just", "file", "files",
+    "the",
+    "and",
+    "for",
+    "with",
+    "that",
+    "this",
+    "from",
+    "into",
+    "when",
+    "then",
+    "have",
+    "your",
+    "make",
+    "sure",
+    "keep",
+    "add",
+    "added",
+    "adding",
+    "all",
+    "are",
+    "can",
+    "you",
+    "use",
+    "using",
+    "now",
+    "also",
+    "them",
+    "they",
+    "just",
+    "file",
+    "files",
+    // vague words that show up everywhere and prove nothing
+    "start",
+    "work",
+    "working",
+    "going",
+    "get",
+    "got",
+    "done",
+    "really",
+    "good",
+    "better",
+    "more",
+    "even",
+    "thing",
+    "what",
+    "think",
+    "sense",
+    "want",
+    "need",
+    "let",
+    "lets",
+    "see",
+    "okay",
+    "those",
+    "these",
+    "there",
+    "their",
+    "here",
+    "out",
+    "about",
+    "over",
+    "some",
+    "any",
+    "each",
+    "every",
+    "very",
+    "much",
+    "most",
+    "best",
+    "new",
+    "one",
+    "until",
+    "way",
+    "it",
+    "its",
+    "project",
+    "interesting",
+    "able",
+    "should",
+    "would",
+    "could",
+    "will",
+    "our",
+    "my",
+    "me",
 ];
 
 pub fn words(s: &str) -> Vec<String> {
@@ -202,8 +285,35 @@ pub fn candidates<'a>(ev: &Event, ctx: &str, open: &[&'a Todo], n: usize) -> Vec
 }
 
 /// A command that checks work rather than changes it: tests, builds, linters, type checks, CI, PRs.
+/// Whether a piece of saved evidence still holds up under today's rules. Used once to recheck
+/// a ledger built by looser rules. Claims are stored as "claimed: ...", checks as "<cmd> <output>".
+pub fn still_proof(todo: &str, note: &str) -> bool {
+    let (claim, body) = match note.strip_prefix("claimed: ") {
+        Some(b) => (true, b),
+        None => (false, note),
+    };
+    let tw = words(todo).len();
+    if tw == 0 || (claim && tw < 2) {
+        return false;
+    }
+    let (hits, frac) = overlap(todo, &words(body));
+    let l = body.to_lowercase();
+    hits >= tw.min(2)
+        && frac >= if claim { 0.6 } else { 0.5 }
+        && (claim || is_check(body) || l.contains("/pull/") || l.contains("merged"))
+}
+
 fn is_check(ctx: &str) -> bool {
-    let l = ctx.to_lowercase();
+    // only a command the agent ran counts; a message it sent saying "tests pass" does not
+    let (name, input) = ctx.split_once(' ').unwrap_or((ctx, ""));
+    let n = name.to_lowercase();
+    if !["bash", "shell", "exec", "command", "terminal"]
+        .iter()
+        .any(|k| n.contains(k))
+    {
+        return false;
+    }
+    let l = input.to_lowercase();
     [
         "test",
         "vitest",
@@ -229,11 +339,27 @@ fn is_check(ctx: &str) -> bool {
 
 fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
     let text = ev.text();
-    let ew = words(&format!("{ctx} {text}"));
+    let claim = matches!(ev.kind, EventKind::AssistantMessage { .. });
+    // an agent's long reply touches many words by chance; what it claims is up front
+    let said = if claim {
+        text.split_whitespace()
+            .take(60)
+            .collect::<Vec<_>>()
+            .join(" ")
+    } else {
+        text.clone()
+    };
+    let ew = words(&format!("{ctx} {said}"));
     let mut best: Option<(i64, f64)> = None;
     for t in open {
-        let need = words(&t.text).len().min(2);
+        let tw = words(&t.text).len();
+        // two words in common at least; a one-word to-do only matches a command's own output
+        if tw < 2 && claim {
+            continue;
+        }
+        let need = tw.min(2);
         let (hits, frac) = overlap(&t.text, &ew);
+        let frac = if claim && frac < 0.6 { 0.0 } else { frac };
         // fraction of the to-do's words seen, with more matched words breaking ties
         let score = frac + hits as f64 * 0.01;
         if hits >= need.max(1) && frac >= 0.5 && best.is_none_or(|(_, s)| score > s) {
@@ -275,5 +401,68 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
         todo,
         proof: if todo.is_some() { proof } else { 0.0 },
         keep,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{Harness, Pointer};
+
+    fn todo(id: i64, text: &str) -> Todo {
+        Todo {
+            id,
+            thread_id: "t".into(),
+            text: text.into(),
+            status: "open".into(),
+            evidence: vec![],
+        }
+    }
+    fn ev(kind: EventKind) -> Event {
+        Event {
+            session_id: "t".into(),
+            harness: Harness::Claude,
+            cwd: None,
+            timestamp: None,
+            at: Pointer {
+                path: "p".into(),
+                line: 1,
+            },
+            kind,
+        }
+    }
+
+    #[test]
+    fn a_message_saying_tests_pass_is_not_a_check() {
+        let t = [todo(1, "Install to my phone")];
+        let open: Vec<&Todo> = t.iter().collect();
+        let e = ev(EventKind::ToolResult {
+            output: "sent: Garden progress, all 7 garden tests pass, install to phone next".into(),
+            is_error: false,
+        });
+        let j = heuristic(
+            &e,
+            "mcp__t3-code__send_to_user {\"message\":\"tests pass\"}",
+            &open,
+        );
+        assert!(j.proof < 0.8, "{j:?}");
+        let j = heuristic(
+            &e,
+            "Bash xcodebuild test -destination phone && install",
+            &open,
+        );
+        assert!(j.proof >= 0.8 && j.todo == Some(1), "{j:?}");
+    }
+
+    #[test]
+    fn vague_or_one_word_todos_are_not_claimed_by_chance() {
+        let t = [
+            todo(1, "The nails"),
+            todo(2, "Start working on a personal project"),
+        ];
+        let open: Vec<&Todo> = t.iter().collect();
+        let e = ev(EventKind::AssistantMessage { text: "Done. Right now plants are just money, and the nails and timber in the project are only decoration.".into() });
+        let j = heuristic(&e, "", &open);
+        assert_eq!(j.todo, None, "{j:?}");
     }
 }

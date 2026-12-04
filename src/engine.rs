@@ -60,6 +60,29 @@ pub struct Nudge {
 
 impl Engine {
     pub fn new(ledger: Ledger, extractor: Extractor, judge: Judge) -> Self {
+        // a ledger built by looser rules is rechecked once
+        if let Ok((d, r)) = ledger.recheck(matches!(extractor, Extractor::Heuristic))
+            && d + r > 0
+        {
+            eprintln!(
+                "mimetic: rechecked the ledger: {d} non-asks removed, {r} to-dos lost weak proof"
+            );
+        }
+        let mut seen: HashMap<String, VecDeque<Seen>> = HashMap::new();
+        for (tid, at, line, kind, text, verdict, todo) in ledger.seen().unwrap_or_default() {
+            let q = seen.entry(tid).or_default();
+            q.push_back(Seen {
+                at,
+                line,
+                kind: intern(&kind),
+                text,
+                verdict: intern(&verdict),
+                todo,
+            });
+            if q.len() > SEEN_CAP {
+                q.pop_front();
+            }
+        }
         Self {
             ledger,
             extractor,
@@ -68,7 +91,7 @@ impl Engine {
             ttl: Duration::from_secs(300),
             last_call: HashMap::new(),
             stats: Stats::default(),
-            seen: HashMap::new(),
+            seen,
             counts: HashMap::new(),
             t3: HashMap::new(),
         }
@@ -76,6 +99,9 @@ impl Engine {
 
     /// Read whatever was appended to a transcript since last time and process it.
     pub async fn ingest_file(&mut self, harness: Harness, path: &str) -> Result<usize> {
+        // one file reached through a symlinked folder is still one file
+        let real = std::fs::canonicalize(path).map(|p| p.to_string_lossy().to_string());
+        let path = real.as_deref().unwrap_or(path);
         let (bytes, lines) = self.ledger.offset(path)?;
         let mut f = std::fs::File::open(path)?;
         let len = f.metadata()?.len();
@@ -225,15 +251,26 @@ impl Engine {
             }
         };
         *self.counts.entry(tid.clone()).or_default() += 1;
-        let q = self.seen.entry(tid).or_default();
-        q.push_back(Seen {
+        let s = Seen {
             at: ev.timestamp.clone(),
             line: ev.at.line,
             kind: crate::triage::kind_name(&ev.kind),
             text: crate::model::clip(&ev.text().replace('\n', " "), 220),
             verdict,
             todo,
-        });
+        };
+        self.ledger.add_seen(
+            &tid,
+            s.at.as_deref(),
+            s.line,
+            s.kind,
+            &s.text,
+            s.verdict,
+            s.todo,
+            SEEN_CAP,
+        )?;
+        let q = self.seen.entry(tid).or_default();
+        q.push_back(s);
         while q.len() > SEEN_CAP {
             q.pop_front();
         }
@@ -259,6 +296,16 @@ impl Engine {
         }
         let draft = draft_for(&remaining);
         self.ledger.set_state(thread, "would_nudge")?;
+        // say it once; the same nudge again with nothing changed is noise
+        let last = self
+            .ledger
+            .verdicts(thread)?
+            .into_iter()
+            .rev()
+            .find(|v| v.kind == "would_nudge");
+        if last.is_some_and(|v| v.detail == draft) {
+            return Ok(None);
+        }
         self.ledger.verdict(thread, "would_nudge", &draft)?;
         Ok(Some(Nudge {
             thread: thread.to_string(),
@@ -398,4 +445,28 @@ fn count_word(n: usize) -> String {
     .get(n)
     .map(|s| s.to_string())
     .unwrap_or(n.to_string())
+}
+
+/// Kinds and verdicts read back from the ledger, as the static names the engine uses.
+fn intern(s: &str) -> &'static str {
+    const NAMES: &[&str] = &[
+        "user_prompt",
+        "relayed",
+        "assistant_message",
+        "tool_call",
+        "tool_result",
+        "stop",
+        "compact",
+        "subagent_start",
+        "subagent_stop",
+        "forgotten",
+        "held",
+        "kept",
+        "to-dos",
+        "proof",
+        "claimed",
+        "brief",
+        "failed",
+    ];
+    NAMES.iter().find(|n| **n == s).copied().unwrap_or("other")
 }
