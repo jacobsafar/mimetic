@@ -323,9 +323,20 @@ async fn api_review(State(s): State<Shared>, Json(r): Json<ReviewReq>) -> Json<V
 }
 
 async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result<usize> {
+    let mut changed = 0;
+    // a sub-agent's brief is read by the judge once: only what it must deliver stays a to-do
+    let brief = s.lock().await.brief_prompt(id)?;
+    if let Some(prompt) = brief {
+        let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+        let _ = std::fs::write(
+            mimetic::judge_cli::workdir().join(format!("last-brief-{}.txt", short(id))),
+            format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
+        );
+        changed += s.lock().await.apply_brief(id, &answer, p.name())?;
+    }
     // build the question under the lock, ask without it (it takes a while), apply under it
     let Some((prompt, ids)) = s.lock().await.review_prompt(id)? else {
-        return Ok(0);
+        return Ok(changed);
     };
     let answer = mimetic::judge_cli::ask(p, &prompt).await?;
     // the last question and answer per chat, to see why the judge decided what it did
@@ -334,7 +345,7 @@ async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result
         dir.join(format!("last-review-{}.txt", short(id))),
         format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
     );
-    s.lock().await.apply_review(id, &ids, &answer, p.name())
+    Ok(changed + s.lock().await.apply_review(id, &ids, &answer, p.name())?)
 }
 
 /// Watched chats get judged when something new happened in them, at most every 2 minutes each.

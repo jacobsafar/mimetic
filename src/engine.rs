@@ -412,6 +412,76 @@ impl Engine {
         Ok(n)
     }
 
+    /// What the AI judge is asked about a sub-agent's brief, once: which of it is work to deliver.
+    /// None when the thread isn't a sub-agent, has no brief, or its brief was already read.
+    pub fn brief_prompt(&self, thread: &str) -> Result<Option<String>> {
+        if self.parent_of(thread).is_none()
+            || self
+                .ledger
+                .verdicts(thread)?
+                .iter()
+                .any(|v| v.kind == "brief_read")
+        {
+            return Ok(None);
+        }
+        let briefs = self.ledger.prompts(thread)?;
+        if briefs.is_empty() {
+            return Ok(None);
+        }
+        let mut p = String::from(BRIEF_PROMPT);
+        p.push_str("\nCURRENT LIST\n");
+        for t in self.ledger.todos(thread)? {
+            p.push_str(&format!("- {}\n", t.text));
+        }
+        p.push_str("\nBRIEF\n");
+        let text = briefs
+            .iter()
+            .map(|b| strip_relay_tag(b))
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+        p.push_str(&text.chars().take(16_000).collect::<String>());
+        Ok(Some(p))
+    }
+
+    /// The judge's list of deliverables becomes the sub-agent's to-dos. Items already on the list
+    /// keep their status and proof; what you set by hand stays. Returns how many changed.
+    pub fn apply_brief(&mut self, thread: &str, answer: &str, judge: &str) -> Result<usize> {
+        let Some(items) = crate::judge_cli::json_array(answer) else {
+            anyhow::bail!(
+                "the judge didn't answer in JSON: {}",
+                crate::model::clip(answer.trim(), 200)
+            );
+        };
+        let wanted: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|t| t.trim().trim_end_matches('.').to_string())
+            .filter(|t| t.chars().count() >= 4)
+            .take(crate::extract::THREAD_CAP)
+            .collect();
+        let todos = self.ledger.todos(thread)?;
+        let mut changed = 0;
+        for t in &todos {
+            let keep = t.by_you() || wanted.iter().any(|w| w.eq_ignore_ascii_case(&t.text));
+            if !keep && t.status != "dropped" {
+                self.ledger.set_todo(t.id, "dropped", &[])?;
+                changed += 1;
+            }
+        }
+        for w in &wanted {
+            if !todos.iter().any(|t| t.text.eq_ignore_ascii_case(w)) {
+                self.ledger.add_todo(thread, None, w)?;
+                changed += 1;
+            }
+        }
+        self.ledger.verdict(
+            thread,
+            "brief_read",
+            &format!("{judge} kept {} deliverables from the brief", wanted.len()),
+        )?;
+        Ok(changed)
+    }
+
     /// What the AI judge is asked about a thread: its to-dos and what happened lately.
     /// None when there is nothing to judge.
     pub fn review_prompt(&self, thread: &str) -> Result<Option<(String, Vec<i64>)>> {
@@ -700,6 +770,13 @@ fn intern(s: &str) -> &'static str {
     ];
     NAMES.iter().find(|n| **n == s).copied().unwrap_or("other")
 }
+
+const BRIEF_PROMPT: &str = "Below is a brief one AI agent wrote for a sub-agent, and the to-do list guessed from it by matching words. \
+List only the work the sub-agent must deliver: things that will exist or be true when it is finished (a file written, a feature added, art drawn, a test passing, a result reported). \
+Leave out rules and constraints on how to work (which folder, simulator or tools to use, what not to touch, style or tone), reading lists, file names on their own, background and examples. \
+When an item on the current list is a deliverable, copy its text exactly. Otherwise write each deliverable in under 14 words, starting with a verb. At most 12 items.
+Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a materials array to each build\"]
+";
 
 const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
 Below are the person's to-dos from one chat, then what happened lately (L<line> = line in the transcript). \

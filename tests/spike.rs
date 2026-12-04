@@ -648,3 +648,64 @@ fn engine_at(db: &std::path::Path) -> Engine {
         Judge::Heuristic,
     )
 }
+
+#[tokio::test]
+async fn the_judge_keeps_only_what_a_sub_agent_must_deliver() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p-3.jsonl");
+    let sub_dir = dir.path().join("p-3").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-c3.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-3","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Make the garden art"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-3","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Draw the iron hook.\nUse the line recipe colours so it fits the palette.\nNever skip ahead.\nThe garden has three mini games; build them on the green."}})),
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+        .await
+        .unwrap();
+    e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+        .await
+        .unwrap();
+    let kid = "p-3/agent-c3";
+    let hook = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.text == "Draw the iron hook")
+        .unwrap();
+    e.ledger.set_todo(hook.id, "claimed", &[]).unwrap();
+    // the parent you typed in has no brief to read
+    assert!(e.brief_prompt("p-3").unwrap().is_none());
+    let q = e
+        .brief_prompt(kid)
+        .unwrap()
+        .expect("a sub-agent's brief is read");
+    assert!(q.contains("Never skip ahead"), "{q}");
+    let answer = r#"["Draw the iron hook", "Build three mini games on the green"]"#;
+    e.apply_brief(kid, answer, "claude").unwrap();
+    let left: Vec<(String, String)> = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.status != "dropped")
+        .map(|t| (t.text, t.status))
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            ("Draw the iron hook".to_string(), "claimed".to_string()),
+            (
+                "Build three mini games on the green".to_string(),
+                "open".to_string()
+            ),
+        ]
+    );
+    // read once
+    assert!(e.brief_prompt(kid).unwrap().is_none());
+}
