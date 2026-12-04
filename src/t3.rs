@@ -17,12 +17,18 @@ pub struct T3Thread {
     pub parent: Option<String>,
     pub archived: bool,
     pub settled: bool,
+    /// when you last opened it in T3; the one you're looking at has the newest
+    pub last_visited: Option<String>,
 }
 
 pub fn db_path() -> PathBuf {
     std::env::var_os("MIMETIC_T3_DB")
         .map(Into::into)
-        .unwrap_or_else(|| dirs::home_dir().unwrap_or_default().join(".t3/userdata/statev2.sqlite"))
+        .unwrap_or_else(|| {
+            dirs::home_dir()
+                .unwrap_or_default()
+                .join(".t3/userdata/statev2.sqlite")
+        })
 }
 
 const QUERY: &str = "
@@ -31,7 +37,8 @@ SELECT json_extract(p.payload_json,'$.nativeThreadRef.nativeId') AS session_id,
        json_extract(t.payload_json,'$.settledAt'),
        json_extract(t.payload_json,'$.lineage.relationshipToParent'),
        json_extract(t.payload_json,'$.lineage.parentThreadId'),
-       pr.title
+       pr.title,
+       COALESCE(json_extract(t.payload_json,'$.lastVisitedAt'), t.updated_at)
 FROM orchestration_v2_projection_provider_threads p
 JOIN orchestration_v2_projection_threads t USING(thread_id)
 LEFT JOIN projection_projects pr ON pr.project_id = t.project_id
@@ -54,7 +61,12 @@ pub fn load() -> HashMap<String, T3Thread> {
 
 fn read(path: &std::path::Path) -> Result<HashMap<String, T3Thread>> {
     let uri = format!("file:{}?mode=ro", path.display());
-    let db = Connection::open_with_flags(&uri, OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_URI | OpenFlags::SQLITE_OPEN_NO_MUTEX)?;
+    let db = Connection::open_with_flags(
+        &uri,
+        OpenFlags::SQLITE_OPEN_READ_ONLY
+            | OpenFlags::SQLITE_OPEN_URI
+            | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
     db.busy_timeout(std::time::Duration::from_secs(2))?;
     read_from(&db)
 }
@@ -73,6 +85,7 @@ pub fn read_from(db: &Connection) -> Result<HashMap<String, T3Thread>> {
                 subagent: r.get::<_, Option<String>>(5)?.as_deref() == Some("subagent"),
                 parent: r.get(6)?,
                 project: r.get::<_, Option<String>>(7)?.filter(|p| !p.is_empty()),
+                last_visited: r.get::<_, Option<String>>(8).ok().flatten(),
             },
         ))
     })?;

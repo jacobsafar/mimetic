@@ -4,12 +4,15 @@
 //! tools are response_item/function_call(+_output). Older rollouts have no wrapper: the first
 //! line is {id, timestamp, instructions} and the rest are bare response items. Both are read.
 
-use super::{user_kind, SessionCtx};
+use super::{SessionCtx, user_kind};
 use crate::model::{Event, EventKind, Harness, Pointer};
 use serde_json::Value;
 
 pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mut Vec<Event>) {
-    let ts = v.get("timestamp").and_then(Value::as_str).map(str::to_string);
+    let ts = v
+        .get("timestamp")
+        .and_then(Value::as_str)
+        .map(str::to_string);
     let (ty, p) = match (v.get("type").and_then(Value::as_str), v.get("payload")) {
         (Some(t), Some(p)) => (t, p),
         // legacy: bare response item, or the header line
@@ -23,7 +26,11 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
     };
     if ty == "session_meta" {
         let meta = p.get("meta").unwrap_or(p);
-        if let Some(id) = meta.get("id").or_else(|| meta.get("session_id")).and_then(Value::as_str) {
+        if let Some(id) = meta
+            .get("id")
+            .or_else(|| meta.get("session_id"))
+            .and_then(Value::as_str)
+        {
             s.session_id = Some(id.to_string());
         }
         if let Some(cwd) = meta.get("cwd").and_then(Value::as_str) {
@@ -43,7 +50,10 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         harness: Harness::Codex,
         cwd: s.cwd.clone(),
         timestamp: ts.clone(),
-        at: Pointer { path: path.to_string(), line },
+        at: Pointer {
+            path: path.to_string(),
+            line,
+        },
         kind,
     };
     let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
@@ -53,39 +63,77 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
             user(s, &text_of(p), |k, s| out.push(mk(k, s)))
         }
         ("event_msg", "agent_message") => agent(s, &text_of(p), |k, s| out.push(mk(k, s))),
-        ("response_item", "message") if p.get("role").and_then(Value::as_str) == Some("assistant") => {
+        ("response_item", "message")
+            if p.get("role").and_then(Value::as_str) == Some("assistant") =>
+        {
             agent(s, &text_of(p), |k, s| out.push(mk(k, s)))
         }
-        ("event_msg", "context_compacted") | ("compacted", _) => out.push(mk(EventKind::Compact, s)),
-        ("response_item", "function_call") | ("response_item", "custom_tool_call") | ("response_item", "local_shell_call") => {
-            let name = p.get("name").and_then(Value::as_str).unwrap_or("shell").to_string();
+        ("event_msg", "context_compacted") | ("compacted", _) => {
+            out.push(mk(EventKind::Compact, s))
+        }
+        ("response_item", "function_call")
+        | ("response_item", "custom_tool_call")
+        | ("response_item", "local_shell_call") => {
+            let name = p
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or("shell")
+                .to_string();
             let input = p
                 .get("arguments")
                 .or_else(|| p.get("input"))
                 .or_else(|| p.get("action"))
-                .map(|a| a.as_str().map(str::to_string).unwrap_or_else(|| a.to_string()))
+                .map(|a| {
+                    a.as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| a.to_string())
+                })
                 .unwrap_or_default();
             out.push(mk(EventKind::ToolCall { name, input }, s));
         }
-        ("response_item", "function_call_output") | ("response_item", "custom_tool_call_output") => {
+        ("response_item", "function_call_output")
+        | ("response_item", "custom_tool_call_output") => {
             let o = p.get("output").unwrap_or(&Value::Null);
             // shell output is often a JSON string {"output": "...", "metadata": {"exit_code": n}}
-            let (output, code) = match o.as_str().and_then(|s| serde_json::from_str::<Value>(s).ok()) {
+            let (output, code) = match o
+                .as_str()
+                .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            {
                 Some(inner) if inner.is_object() => (
-                    inner.get("output").and_then(Value::as_str).unwrap_or("").to_string(),
-                    inner.get("metadata").and_then(|m| m.get("exit_code")).and_then(Value::as_i64),
+                    inner
+                        .get("output")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string(),
+                    inner
+                        .get("metadata")
+                        .and_then(|m| m.get("exit_code"))
+                        .and_then(Value::as_i64),
                 ),
                 _ => {
-                    let text = o.as_str().map(str::to_string).unwrap_or_else(|| o.to_string());
+                    let text = o
+                        .as_str()
+                        .map(str::to_string)
+                        .unwrap_or_else(|| o.to_string());
                     // newer Codex: "Exit code: 1\nWall time: ...\nOutput:\n..."
                     let code = text
                         .lines()
-                        .find_map(|l| l.trim().strip_prefix("Exit code:").or_else(|| l.trim().strip_prefix("Process exited with code")))
+                        .find_map(|l| {
+                            l.trim()
+                                .strip_prefix("Exit code:")
+                                .or_else(|| l.trim().strip_prefix("Process exited with code"))
+                        })
                         .and_then(|n| n.split_whitespace().next()?.parse().ok());
                     (text, code)
                 }
             };
-            out.push(mk(EventKind::ToolResult { output, is_error: code.is_some_and(|c| c != 0) }, s));
+            out.push(mk(
+                EventKind::ToolResult {
+                    output,
+                    is_error: code.is_some_and(|c| c != 0),
+                },
+                s,
+            ));
         }
         _ => {}
     }
@@ -108,7 +156,12 @@ fn agent(s: &mut SessionCtx, text: &str, mut push: impl FnMut(EventKind, &Sessio
         return;
     }
     s.last_agent = Some(t.to_string());
-    push(EventKind::AssistantMessage { text: t.to_string() }, s);
+    push(
+        EventKind::AssistantMessage {
+            text: t.to_string(),
+        },
+        s,
+    );
 }
 
 /// The words of a message, whatever shape: "message", "text", or a content array of
@@ -132,7 +185,10 @@ fn text_of(p: &Value) -> String {
 
 /// rollout-2026-11-03T10-00-00-<uuid>.jsonl → <uuid>
 fn stem_id(path: &str) -> String {
-    let stem = std::path::Path::new(path).file_stem().map(|s| s.to_string_lossy().to_string()).unwrap_or_default();
+    let stem = std::path::Path::new(path)
+        .file_stem()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_default();
     let parts: Vec<&str> = stem.split('-').collect();
     if parts.len() >= 5 {
         parts[parts.len() - 5..].join("-")

@@ -13,7 +13,9 @@ pub fn parse(harness: Harness, path: &str, text: &str, first_line: u64) -> Vec<E
         if raw.is_empty() {
             continue;
         }
-        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else { continue };
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(raw) else {
+            continue;
+        };
         match harness {
             Harness::Claude => claude::parse_line(&v, path, line, &mut session, &mut out),
             Harness::Codex => codex::parse_line(&v, path, line, &mut session, &mut out),
@@ -75,6 +77,9 @@ pub fn is_relayed(text: &str) -> bool {
         // T3 Code's orchestrator briefs its sub-agents and hands context to new threads like this
         || (t.starts_with("Act as the ") && t.contains("sub-agent"))
         || t.starts_with("Context handoff (")
+        // a coordinator session handing work to a thread session
+        || t.starts_with("The note below was written by the coordinator")
+        || t.starts_with("<coordinator-relay")
 }
 
 /// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.
@@ -85,9 +90,13 @@ pub fn user_kind(text: &str) -> Option<crate::model::EventKind> {
     if is_injected(text) {
         None
     } else if is_relayed(text) {
-        Some(EventKind::Relayed { text: text.to_string() })
+        Some(EventKind::Relayed {
+            text: text.to_string(),
+        })
     } else {
-        Some(EventKind::UserPrompt { text: text.to_string() })
+        Some(EventKind::UserPrompt {
+            text: text.to_string(),
+        })
     }
 }
 
@@ -95,7 +104,13 @@ pub fn user_kind(text: &str) -> Option<crate::model::EventKind> {
 /// not the user's words, so they are cut out before anything reads the message.
 pub fn strip_blocks(text: &str) -> String {
     let mut out = text.to_string();
-    for tag in ["system-reminder", "system-note", "ide_selection", "ide_opened_file", "user-prompt-submit-hook"] {
+    for tag in [
+        "system-reminder",
+        "system-note",
+        "ide_selection",
+        "ide_opened_file",
+        "user-prompt-submit-hook",
+    ] {
         let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
         while let Some(i) = out.find(&open) {
             match out[i..].find(&close) {

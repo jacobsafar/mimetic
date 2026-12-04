@@ -3,7 +3,7 @@
 
 use crate::model::Pointer;
 use anyhow::Result;
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use std::path::Path;
 
@@ -79,7 +79,7 @@ impl Ledger {
         }
         // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
         db.execute_batch(
-            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%');
+            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');
              DELETE FROM todos WHERE thread_id IN (SELECT id FROM threads WHERE origin='agent');",
         )?;
         Ok(Self { db })
@@ -97,7 +97,14 @@ impl Ledger {
         Ok(())
     }
 
-    pub fn upsert_thread(&self, id: &str, harness: &str, cwd: Option<&str>, transcript: Option<&str>, ts: Option<&str>) -> Result<()> {
+    pub fn upsert_thread(
+        &self,
+        id: &str,
+        harness: &str,
+        cwd: Option<&str>,
+        transcript: Option<&str>,
+        ts: Option<&str>,
+    ) -> Result<()> {
         self.db.execute(
             "INSERT INTO threads(id, harness, cwd, transcript, last_event_at) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(id) DO UPDATE SET cwd=COALESCE(?3,cwd), transcript=COALESCE(?4,transcript),
@@ -108,7 +115,10 @@ impl Ledger {
     }
 
     pub fn set_state(&self, id: &str, state: &str) -> Result<()> {
-        self.db.execute("UPDATE threads SET state=?2 WHERE id=?1", params![id, state])?;
+        self.db.execute(
+            "UPDATE threads SET state=?2 WHERE id=?1",
+            params![id, state],
+        )?;
         Ok(())
     }
 
@@ -118,7 +128,11 @@ impl Ledger {
             "INSERT OR IGNORE INTO prompts(thread_id, text, path, line) VALUES(?1,?2,?3,?4)",
             params![thread, text, at.path, at.line as i64],
         )?;
-        Ok(if n == 0 { None } else { Some(self.db.last_insert_rowid()) })
+        Ok(if n == 0 {
+            None
+        } else {
+            Some(self.db.last_insert_rowid())
+        })
     }
 
     pub fn add_todo(&self, thread: &str, prompt_id: Option<i64>, text: &str) -> Result<i64> {
@@ -145,12 +159,17 @@ impl Ledger {
     }
 
     pub fn mark(&self, todo: i64, status: &str, ev: Option<Evidence>) -> Result<()> {
-        let cur: String = self.db.query_row("SELECT evidence FROM todos WHERE id=?1", [todo], |r| r.get(0))?;
+        let cur: String =
+            self.db
+                .query_row("SELECT evidence FROM todos WHERE id=?1", [todo], |r| {
+                    r.get(0)
+                })?;
         let mut list: Vec<Evidence> = serde_json::from_str(&cur).unwrap_or_default();
         if let Some(e) = ev
-            && !list.contains(&e) {
-                list.push(e);
-            }
+            && !list.contains(&e)
+        {
+            list.push(e);
+        }
         self.db.execute(
             "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
             params![todo, status, serde_json::to_string(&list)?],
@@ -169,9 +188,11 @@ impl Ledger {
     pub fn offset(&self, path: &str) -> Result<(u64, u64)> {
         Ok(self
             .db
-            .query_row("SELECT bytes, lines FROM offsets WHERE path=?1", [path], |r| {
-                Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64))
-            })
+            .query_row(
+                "SELECT bytes, lines FROM offsets WHERE path=?1",
+                [path],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
             .optional()?
             .unwrap_or((0, 0)))
     }
@@ -188,16 +209,49 @@ impl Ledger {
         let mut st = self.db.prepare(
             "SELECT id, harness, cwd, transcript, state, last_event_at, title, origin FROM threads ORDER BY last_event_at DESC",
         )?;
-        type Row = (String, String, Option<String>, Option<String>, String, Option<String>, Option<String>, String);
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
         let base: Vec<Row> = st
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?, r.get(7)?)))?
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
             .collect::<Result<_, _>>()?;
         base.into_iter()
-            .map(|(id, harness, cwd, transcript, state, last, title, origin)| {
-                let todos = self.todos(&id)?;
-                let verdicts = self.verdicts(&id)?;
-                Ok(Thread { id, title, origin, harness, cwd, transcript, state, last_event_at: last, todos, verdicts })
-            })
+            .map(
+                |(id, harness, cwd, transcript, state, last, title, origin)| {
+                    let todos = self.todos(&id)?;
+                    let verdicts = self.verdicts(&id)?;
+                    Ok(Thread {
+                        id,
+                        title,
+                        origin,
+                        harness,
+                        cwd,
+                        transcript,
+                        state,
+                        last_event_at: last,
+                        todos,
+                        verdicts,
+                    })
+                },
+            )
             .collect()
     }
 
@@ -205,7 +259,8 @@ impl Ledger {
     pub fn set_watched(&self, ids: &[String]) -> Result<()> {
         self.db.execute("DELETE FROM watched", [])?;
         for id in ids {
-            self.db.execute("INSERT OR IGNORE INTO watched(thread_id) VALUES(?1)", [id])?;
+            self.db
+                .execute("INSERT OR IGNORE INTO watched(thread_id) VALUES(?1)", [id])?;
         }
         Ok(())
     }
@@ -218,14 +273,24 @@ impl Ledger {
 
     /// Everything the user typed in a thread, oldest first.
     pub fn prompts(&self, thread: &str) -> Result<Vec<String>> {
-        let mut st = self.db.prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
+        let mut st = self
+            .db
+            .prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
         let rows = st.query_map([thread], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 
     pub fn verdicts(&self, thread: &str) -> Result<Vec<Verdict>> {
-        let mut st = self.db.prepare("SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id")?;
-        let rows = st.query_map([thread], |r| Ok(Verdict { at: r.get(0)?, kind: r.get(1)?, detail: r.get(2)? }))?;
+        let mut st = self
+            .db
+            .prepare("SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id")?;
+        let rows = st.query_map([thread], |r| {
+            Ok(Verdict {
+                at: r.get(0)?,
+                kind: r.get(1)?,
+                detail: r.get(2)?,
+            })
+        })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
 }

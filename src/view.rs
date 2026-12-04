@@ -1,7 +1,7 @@
 //! What the app shows: every thread with a state you can read at a glance, its to-dos and
 //! proof, what Mimetic would say as you, and the recent events with what was decided about each.
 
-use crate::engine::{draft_for, Engine, Seen};
+use crate::engine::{Engine, Seen, draft_for};
 use crate::ledger::{Thread, Todo, Verdict};
 use chrono::{DateTime, Utc};
 use serde::Serialize;
@@ -52,33 +52,70 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
         if !all && !watched.contains(&t.id) {
             continue;
         }
-        let last = t.last_event_at.as_deref().and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|d| d.with_timezone(&Utc));
+        let last = t
+            .last_event_at
+            .as_deref()
+            .and_then(|s| DateTime::parse_from_rfc3339(s).ok())
+            .map(|d| d.with_timezone(&Utc));
         if all && last.is_some_and(|l| (now - l).num_days() > days) {
             continue;
         }
         let tid = t.id.clone();
-        let seen: Vec<Seen> = e.seen.get(&t.id).map(|q| q.iter().rev().take(150).cloned().collect()).unwrap_or_default();
+        let seen: Vec<Seen> = e
+            .seen
+            .get(&t.id)
+            .map(|q| q.iter().rev().take(150).cloned().collect())
+            .unwrap_or_default();
         threads.push(view(t, seen, &e.counts, e.t3.get(&tid), last, now));
     }
     Ok(State {
-        mode: Mode { todos: e.extractor.name(), triage: e.judge.name(), read_only: true },
+        mode: Mode {
+            todos: e.extractor.name(),
+            triage: e.judge.name(),
+            read_only: true,
+        },
         stats: e.stats.clone(),
         held: e.attention.len(),
         threads,
     })
 }
 
-fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u64>, t3: Option<&crate::t3::T3Thread>, last: Option<DateTime<Utc>>, now: DateTime<Utc>) -> ThreadView {
-    let open: Vec<String> = t.todos.iter().filter(|x| x.status != "done" && x.status != "dropped").map(|x| x.text.clone()).collect();
+fn view(
+    t: Thread,
+    seen: Vec<Seen>,
+    counts: &std::collections::HashMap<String, u64>,
+    t3: Option<&crate::t3::T3Thread>,
+    last: Option<DateTime<Utc>>,
+    now: DateTime<Utc>,
+) -> ThreadView {
+    let open: Vec<String> = t
+        .todos
+        .iter()
+        .filter(|x| x.status != "done" && x.status != "dropped")
+        .map(|x| x.text.clone())
+        .collect();
     let done = t.todos.iter().filter(|x| x.status == "done").count();
     let idle = last.map(|l| (now - l).num_seconds()).unwrap_or(i64::MAX);
-    let last_failed = seen.iter().find(|s| s.kind == "tool_result").is_some_and(|s| s.verdict == "failed");
+    let last_failed = seen
+        .iter()
+        .find(|s| s.kind == "tool_result")
+        .is_some_and(|s| s.verdict == "failed");
     let (state, why) = if !t.todos.is_empty() && open.is_empty() || t.state == "done" {
         ("done", "Every to-do has proof.".to_string())
     } else if last_failed && idle > 60 {
-        ("failing", "The last command failed and nothing has run since.".to_string())
+        (
+            "failing",
+            "The last command failed and nothing has run since.".to_string(),
+        )
     } else if t.state == "would_nudge" {
-        ("speaking", format!("The agent stopped with {} to-do{} open. Mimetic would speak up.", open.len(), if open.len() == 1 { "" } else { "s" }))
+        (
+            "speaking",
+            format!(
+                "The agent stopped with {} to-do{} open. Mimetic would speak up.",
+                open.len(),
+                if open.len() == 1 { "" } else { "s" }
+            ),
+        )
     } else if idle <= 600 {
         ("working", "Active in the last 10 minutes.".to_string())
     } else {
@@ -92,7 +129,10 @@ fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u
     } else {
         "Claude Code"
     };
-    let base = std::path::Path::new(&cwd).file_name().map(|f| f.to_string_lossy().to_string()).unwrap_or_default();
+    let base = std::path::Path::new(&cwd)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default();
     let project = match t3.and_then(|x| x.project.clone()) {
         Some(p) => p,
         None if cwd.contains("/.t3/scratch") => "T3 scratch".to_string(),
@@ -103,11 +143,25 @@ fn view(t: Thread, seen: Vec<Seen>, counts: &std::collections::HashMap<String, u
         .map(|x| x.title.clone())
         .filter(|s| !s.trim().is_empty())
         .or_else(|| t.title.clone())
-        .unwrap_or_else(|| if project.is_empty() { short(&t.id) } else { project.clone() });
-    let origin = if t3.is_some_and(|x| x.subagent) { "agent".to_string() } else { t.origin.clone() };
+        .unwrap_or_else(|| {
+            if project.is_empty() {
+                short(&t.id)
+            } else {
+                project.clone()
+            }
+        });
+    let origin = if t3.is_some_and(|x| x.subagent) {
+        "agent".to_string()
+    } else {
+        t.origin.clone()
+    };
     ThreadView {
         events: counts.get(&t.id).copied().unwrap_or(0),
-        draft: if open.is_empty() { None } else { Some(draft_for(&open)) },
+        draft: if open.is_empty() {
+            None
+        } else {
+            Some(draft_for(&open))
+        },
         verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
         id: t.id,
         title,
@@ -144,6 +198,9 @@ pub struct MatchRequest {
     pub texts: Vec<String>,
     #[serde(default)]
     pub window_title: String,
+    /// the app that owns the window ("T3 Code", "Terminal", ...)
+    #[serde(default)]
+    pub app: String,
 }
 
 #[derive(Serialize)]
@@ -169,6 +226,16 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
         if t.origin == "agent" {
             continue;
         }
+        // a drop on T3 Code is a T3 thread; a drop anywhere else isn't
+        let on_t3 = req.app.to_lowercase().contains("t3");
+        if !req.app.is_empty() && on_t3 != (t.app == "T3 Code") {
+            continue;
+        }
+        let visited =
+            e.t3.get(&t.id)
+                .and_then(|x| x.last_visited.clone())
+                .or_else(|| t.last_event_at.clone())
+                .unwrap_or_default();
         let prompts = e.ledger.prompts(&t.id)?;
         let corpus = format!("{} {}", t.title, prompts.join(" "));
         let mut tw: Vec<String> = crate::triage::words(&corpus);
@@ -182,17 +249,35 @@ pub fn match_chat(e: &Engine, req: &MatchRequest) -> anyhow::Result<Vec<Candidat
             let mut s = hits / (tw.len() as f64).clamp(12.0, 60.0);
             let title = t.title.trim_end_matches('…').to_lowercase();
             // the drop landed on a row or header showing exactly this title (T3's sidebar)
-            if title.len() >= 4 && req.texts.iter().take(6).any(|x| x.trim().to_lowercase() == title) {
+            if title.len() >= 4
+                && req
+                    .texts
+                    .iter()
+                    .take(6)
+                    .any(|x| x.trim().to_lowercase() == title)
+            {
                 s += 2.0;
-            } else if title.len() >= 6 && (wt.contains(&title) || screen.to_lowercase().contains(&title)) {
+            } else if title.len() >= 6
+                && (wt.contains(&title) || screen.to_lowercase().contains(&title))
+            {
                 s += 0.5;
             }
             s.min(3.0)
         };
-        out.push(Candidate { id: t.id, title: t.title, app: t.app, state: t.state, score });
+        out.push((
+            visited,
+            Candidate {
+                id: t.id,
+                title: t.title,
+                app: t.app,
+                state: t.state,
+                score,
+            },
+        ));
     }
-    // best match first; ties (and no match at all) fall back to most recent, the ledger's order
-    out.sort_by(|a, b| b.score.total_cmp(&a.score));
+    // best match first; ties (and no text at all) go to the thread you opened most recently
+    out.sort_by(|a, b| b.1.score.total_cmp(&a.1.score).then_with(|| b.0.cmp(&a.0)));
+    let mut out: Vec<Candidate> = out.into_iter().map(|x| x.1).collect();
     out.truncate(8);
     Ok(out)
 }

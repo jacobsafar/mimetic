@@ -36,8 +36,13 @@ if [[ -n "${DEVELOPER_ID:-}" ]]; then
   codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP/Contents/MacOS/mimetic"
   codesign --force --options runtime --timestamp --sign "$DEVELOPER_ID" "$APP"
 else
-  codesign --force --sign - "$APP/Contents/MacOS/mimetic"
-  codesign --force --sign - "$APP"
+  # Sign with a local Apple Development cert when there is one: a stable identity means
+  # macOS keeps the Accessibility permission across rebuilds. Ad-hoc otherwise.
+  IDENT="$(security find-identity -v -p codesigning 2>/dev/null | awk -F'"' '/Apple Development/ {print $2; exit}')"
+  IDENT="${IDENT:--}"
+  echo "  identity: $IDENT"
+  codesign --force --sign "$IDENT" "$APP/Contents/MacOS/mimetic"
+  codesign --force --sign "$IDENT" "$APP"
 fi
 codesign --verify --strict "$APP"
 

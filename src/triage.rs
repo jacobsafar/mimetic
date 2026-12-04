@@ -4,8 +4,8 @@
 
 use crate::ledger::Todo;
 use crate::model::{Event, EventKind};
-use anyhow::{bail, Result};
-use serde_json::{json, Map, Value};
+use anyhow::{Result, bail};
+use serde_json::{Map, Value, json};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Keep {
@@ -38,11 +38,15 @@ pub struct Jev {
 
 impl Judge {
     pub fn from_env() -> Self {
-        match std::env::var("TYPESAFE_API_KEY").ok().filter(|k| !k.is_empty()) {
+        match std::env::var("TYPESAFE_API_KEY")
+            .ok()
+            .filter(|k| !k.is_empty())
+        {
             Some(key) => Judge::Jev(Jev {
                 http: reqwest::Client::new(),
                 key,
-                url: std::env::var("TYPESAFE_URL").unwrap_or_else(|_| "https://api.typesafe.ai/v1/systemone".into()),
+                url: std::env::var("TYPESAFE_URL")
+                    .unwrap_or_else(|_| "https://api.typesafe.ai/v1/systemone".into()),
             }),
             None => Judge::Heuristic,
         }
@@ -55,9 +59,16 @@ impl Judge {
     }
     /// `ctx` is the tool call a result answers, so "6 passed" can be tied to "pnpm test webhook".
     pub async fn judge(&self, ev: &Event, ctx: &str, todos: &[Todo]) -> Judgement {
-        let open: Vec<&Todo> = todos.iter().filter(|t| t.status != "done" && t.status != "dropped").collect();
+        let open: Vec<&Todo> = todos
+            .iter()
+            .filter(|t| t.status != "done" && t.status != "dropped")
+            .collect();
         if open.is_empty() {
-            return Judgement { todo: None, proof: 0.0, keep: Keep::Drop };
+            return Judgement {
+                todo: None,
+                proof: 0.0,
+                keep: Keep::Drop,
+            };
         }
         match self {
             Judge::Heuristic => heuristic(ev, ctx, &open),
@@ -78,7 +89,10 @@ impl Jev {
         for t in open {
             todo_criteria.insert(format!("todo_{}", t.id), Value::String(t.text.clone()));
         }
-        todo_criteria.insert("none".into(), Value::String("The event is not about any of these to-dos.".into()));
+        todo_criteria.insert(
+            "none".into(),
+            Value::String("The event is not about any of these to-dos.".into()),
+        );
         let body = json!({
             "model": "jev-latest",
             "state": {
@@ -95,11 +109,20 @@ impl Jev {
                          "criteria": {"drop": "Routine noise that can be forgotten now.", "attend": "Might matter in the next few minutes, such as a failure that may be retried.", "evidence": "Proof of a to-do or a decision worth keeping."}}
             }
         });
-        let resp = self.http.post(&self.url).bearer_auth(&self.key).json(&body).send().await?;
+        let resp = self
+            .http
+            .post(&self.url)
+            .bearer_auth(&self.key)
+            .json(&body)
+            .send()
+            .await?;
         let status = resp.status();
         let v: Value = resp.json().await?;
         if !status.is_success() {
-            bail!("HTTP {status}: {}", v.get("detail").map(|d| d.to_string()).unwrap_or_default());
+            bail!(
+                "HTTP {status}: {}",
+                v.get("detail").map(|d| d.to_string()).unwrap_or_default()
+            );
         }
         let a = v.get("answers").cloned().unwrap_or(Value::Null);
         let todo = a
@@ -107,13 +130,20 @@ impl Jev {
             .and_then(Value::as_str)
             .and_then(|c| c.strip_prefix("todo_"))
             .and_then(|n| n.parse().ok());
-        let proof = a.pointer("/proof/noul").and_then(Value::as_f64).unwrap_or(0.0);
+        let proof = a
+            .pointer("/proof/noul")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         let keep = match a.pointer("/keep/choice").and_then(Value::as_str) {
             Some("evidence") => Keep::Evidence,
             Some("attend") => Keep::Attend,
             _ => Keep::Drop,
         };
-        Ok(Judgement { todo, proof: if todo.is_some() { proof } else { 0.0 }, keep })
+        Ok(Judgement {
+            todo,
+            proof: if todo.is_some() { proof } else { 0.0 },
+            keep,
+        })
     }
 }
 
@@ -132,8 +162,9 @@ pub fn kind_name(k: &EventKind) -> &'static str {
 }
 
 const STOP: &[&str] = &[
-    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "have", "your", "make", "sure", "keep",
-    "add", "added", "adding", "all", "are", "can", "you", "use", "using", "now", "also", "them", "they", "just", "file", "files",
+    "the", "and", "for", "with", "that", "this", "from", "into", "when", "then", "have", "your",
+    "make", "sure", "keep", "add", "added", "adding", "all", "are", "can", "you", "use", "using",
+    "now", "also", "them", "they", "just", "file", "files",
 ];
 
 pub fn words(s: &str) -> Vec<String> {
@@ -173,9 +204,27 @@ pub fn candidates<'a>(ev: &Event, ctx: &str, open: &[&'a Todo], n: usize) -> Vec
 /// A command that checks work rather than changes it: tests, builds, linters, type checks, CI, PRs.
 fn is_check(ctx: &str) -> bool {
     let l = ctx.to_lowercase();
-    ["test", "vitest", "jest", "pytest", "cargo check", "cargo build", "build", "lint", "tsc", "typecheck", "type-check", "xcodebuild", "gh pr", "gh api", "pulls", "ci ", "check"]
-        .iter()
-        .any(|k| l.contains(k))
+    [
+        "test",
+        "vitest",
+        "jest",
+        "pytest",
+        "cargo check",
+        "cargo build",
+        "build",
+        "lint",
+        "tsc",
+        "typecheck",
+        "type-check",
+        "xcodebuild",
+        "gh pr",
+        "gh api",
+        "pulls",
+        "ci ",
+        "check",
+    ]
+    .iter()
+    .any(|k| l.contains(k))
 }
 
 fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
@@ -192,14 +241,24 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
         }
     }
     let l = text.to_lowercase();
-    let passed = l.contains(" passed") || l.contains("0 failed") || l.contains("tests pass") || l.contains("build succeeded") || l.contains("finished `");
+    let passed = l.contains(" passed")
+        || l.contains("0 failed")
+        || l.contains("tests pass")
+        || l.contains("build succeeded")
+        || l.contains("finished `");
     let pr = l.contains("/pull/") || l.contains("merged");
     let proof = match &ev.kind {
         // proof is a check that passed (or a PR), tied to the command that produced it
-        EventKind::ToolResult { is_error: false, .. } if (passed && is_check(ctx)) || pr => 0.9,
+        EventKind::ToolResult {
+            is_error: false, ..
+        } if (passed && is_check(ctx)) || pr => 0.9,
         EventKind::ToolResult { .. } => 0.0,
         EventKind::AssistantMessage { .. }
-            if l.contains("done") || l.contains("added") || l.contains("opened pr") || l.contains("complete") || l.contains("finished") =>
+            if l.contains("done")
+                || l.contains("added")
+                || l.contains("opened pr")
+                || l.contains("complete")
+                || l.contains("finished") =>
         {
             0.5
         }
@@ -212,5 +271,9 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
         (_, Some(_)) => Keep::Attend,
         _ => Keep::Drop,
     };
-    Judgement { todo, proof: if todo.is_some() { proof } else { 0.0 }, keep }
+    Judgement {
+        todo,
+        proof: if todo.is_some() { proof } else { 0.0 },
+        keep,
+    }
 }

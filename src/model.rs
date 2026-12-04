@@ -38,17 +38,35 @@ pub struct Pointer {
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum EventKind {
     /// Something the human typed. The only source of to-dos.
-    UserPrompt { text: String },
+    UserPrompt {
+        text: String,
+    },
     /// A message typed into the thread by another agent (a T3 Code hand-off, a teammate).
     /// It sets the thread's goal but its lines are never the user's to-dos.
-    Relayed { text: String },
-    AssistantMessage { text: String },
-    ToolCall { name: String, input: String },
-    ToolResult { output: String, is_error: bool },
-    SubagentStart { name: String },
-    SubagentStop { name: String },
+    Relayed {
+        text: String,
+    },
+    AssistantMessage {
+        text: String,
+    },
+    ToolCall {
+        name: String,
+        input: String,
+    },
+    ToolResult {
+        output: String,
+        is_error: bool,
+    },
+    SubagentStart {
+        name: String,
+    },
+    SubagentStop {
+        name: String,
+    },
     Compact,
-    Stop { last_message: Option<String> },
+    Stop {
+        last_message: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -67,7 +85,9 @@ impl Event {
     /// for "did it pass", and the pointer keeps the rest reachable.
     pub fn text(&self) -> String {
         match &self.kind {
-            EventKind::UserPrompt { text } | EventKind::Relayed { text } | EventKind::AssistantMessage { text } => text.clone(),
+            EventKind::UserPrompt { text }
+            | EventKind::Relayed { text }
+            | EventKind::AssistantMessage { text } => text.clone(),
             EventKind::ToolCall { name, input } => format!("{name} {}", clip(input, 400)),
             EventKind::ToolResult { output, .. } => clip_tail(output, 800),
             EventKind::SubagentStart { name } => format!("subagent started: {name}"),

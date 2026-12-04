@@ -51,12 +51,12 @@ enum Daemon {
         _ = try? await session.data(for: req)
     }
 
-    static func match(title: String, texts: [String]) async -> [Candidate]? {
+    static func match(title: String, app: String, texts: [String]) async -> [Candidate]? {
         guard let u = URL(string: "\(base)/api/match") else { return nil }
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["window_title": title, "texts": texts])
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["window_title": title, "app": app, "texts": texts])
         guard let (d, _) = try? await session.data(for: req),
               let r = try? JSONDecoder().decode(MatchResp.self, from: d) else { return nil }
         return r.candidates
@@ -725,7 +725,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         d.view.thinking = true
         Task { @MainActor in
             let (title, texts) = await Task.detached { chatText(pid: w.pid, at: p) }.value
-            let cands = await Daemon.match(title: title, texts: texts)
+            let cands = await Daemon.match(title: title, app: w.owner, texts: texts)
             d.view.thinking = false
             guard let cands, !cands.isEmpty else {
                 self.pick(d, w, p, [], note: cands == nil ? "The watcher isn't answering yet. Try again in a moment." : "No threads in the last 7 days.")
