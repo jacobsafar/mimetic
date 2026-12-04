@@ -198,15 +198,28 @@ async fn api_state(
     State(s): State<Shared>,
     axum::extract::Query(q): axum::extract::Query<StateQuery>,
 ) -> Json<Value> {
-    let e = s.lock().await;
-    match mimetic::view::state(
-        &e,
-        q.days.unwrap_or(7),
-        q.all
-            .as_deref()
-            .is_some_and(|a| matches!(a, "true" | "1" | "yes")),
-    ) {
-        Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
+    let mut e = s.lock().await;
+    let days = q.days.unwrap_or(7);
+    let all = q
+        .all
+        .as_deref()
+        .is_some_and(|a| matches!(a, "true" | "1" | "yes"));
+    // the drops ask every couple of seconds; build the answer again only when something changed
+    // (or once a minute, for the times in it)
+    let key = e.state_key();
+    if let Some((k, at, v)) = e.state_cache.get(&(days, all))
+        && *k == key
+        && at.elapsed() < std::time::Duration::from_secs(60)
+    {
+        return Json(v.clone());
+    }
+    match mimetic::view::state(&e, days, all) {
+        Ok(v) => {
+            let v = serde_json::to_value(v).unwrap_or_default();
+            e.state_cache
+                .insert((days, all), (key, std::time::Instant::now(), v.clone()));
+            Json(v)
+        }
         Err(err) => Json(json!({"error": err.to_string()})),
     }
 }
@@ -403,8 +416,9 @@ async fn t3_titles(shared: Shared) {
             .await
             .unwrap_or_default();
         let mut e = shared.lock().await;
-        if !map.is_empty() {
+        if !map.is_empty() && map != e.t3 {
             e.t3 = map;
+            e.t3_gen += 1;
         }
         // sub-agents of your chats whose brief was read before it counted
         if let Ok(n) = e.catch_up().await
