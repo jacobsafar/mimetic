@@ -281,23 +281,34 @@ async fn backfill(shared: Shared) {
 #[derive(serde::Deserialize)]
 struct TodoReq {
     id: i64,
+    #[serde(default)]
     done: bool,
+    /// "not_a_todo" takes it off the list
+    #[serde(default)]
+    status: Option<String>,
 }
 
 /// You mark a to-do done (or not done). Mimetic's only write is to its own ledger.
 async fn api_todo(State(s): State<Shared>, Json(r): Json<TodoReq>) -> Json<Value> {
     let e = s.lock().await;
-    match e.ledger.mark_by_you(r.id, r.done) {
+    let dropping = r.status.as_deref() == Some("not_a_todo");
+    let res = if dropping {
+        e.ledger.drop_by_you(r.id)
+    } else {
+        e.ledger.mark_by_you(r.id, r.done)
+    };
+    match res {
         Ok(thread) => {
-            let _ = e.ledger.verdict(
-                &thread,
-                "you_marked",
-                &format!(
-                    "to-do {} {}",
-                    r.id,
-                    if r.done { "done" } else { "not done" }
-                ),
-            );
+            let what = if dropping {
+                "not a to-do"
+            } else if r.done {
+                "done"
+            } else {
+                "not done"
+            };
+            let _ = e
+                .ledger
+                .verdict(&thread, "you_marked", &format!("to-do {} {what}", r.id));
             Json(json!({"ok": true}))
         }
         Err(err) => Json(json!({"error": err.to_string()})),

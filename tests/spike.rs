@@ -709,3 +709,64 @@ async fn the_judge_keeps_only_what_a_sub_agent_must_deliver() {
     // read once
     assert!(e.brief_prompt(kid).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_claim_older_than_what_the_judge_saw_stays_a_claim() {
+    use mimetic::engine::Seen;
+    use mimetic::ledger::Evidence;
+    use mimetic::model::Pointer;
+    let mut e = engine();
+    let old = e
+        .ledger
+        .add_todo("t", None, "Add the welcome line on the launch screen")
+        .unwrap();
+    let recent = e.ledger.add_todo("t", None, "Add dark mode").unwrap();
+    let claim = |line| Evidence {
+        note: "claimed: added it".into(),
+        at: Pointer {
+            path: "x.jsonl".into(),
+            line,
+        },
+    };
+    e.ledger.set_todo(old, "claimed", &[claim(40)]).unwrap();
+    e.ledger
+        .set_todo(recent, "claimed", &[claim(6010)])
+        .unwrap();
+    // the judge is shown only lines 6000 and on
+    let q = e.seen.entry("t".into()).or_default();
+    for line in 6000..6020 {
+        q.push_back(Seen {
+            at: None,
+            line,
+            kind: "assistant",
+            text: "working".into(),
+            verdict: "kept",
+            todo: None,
+        });
+    }
+    let (_, ids) = e.review_prompt("t").unwrap().unwrap();
+    let answer = r#"[{"id":1,"status":"open"},{"id":2,"status":"open"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    let st: Vec<String> = e
+        .ledger
+        .todos("t")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.status)
+        .collect();
+    // the old claim it couldn't see stays; the one in view that it says isn't done reopens
+    assert_eq!(st, vec!["claimed", "open"]);
+}
+
+#[test]
+fn you_can_say_something_is_not_a_todo() {
+    let e = engine();
+    let id = e
+        .ledger
+        .add_todo("t", None, "Start working on a personal project")
+        .unwrap();
+    e.ledger.drop_by_you(id).unwrap();
+    let t = &e.ledger.todos("t").unwrap()[0];
+    assert_eq!(t.status, "dropped");
+    assert!(t.by_you());
+}
