@@ -50,6 +50,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Build the app and dmg (ad-hoc signed)
         run: mac/package.sh
+      - name: Spikes still compile
+        run: for f in mac/spikes/*.swift; do swiftc -typecheck -swift-version 5 -target arm64-apple-macos13.0 "$f"; done
       - uses: actions/upload-artifact@v4
         with:
           name: Mimetic-dmg
