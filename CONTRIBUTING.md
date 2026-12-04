@@ -1,7 +1,8 @@
 # Contributing to Mimetic
 
 Mimetic is open source under the [MIT license](LICENSE), and contributions are welcome. This guide
-says what helps most and how to get a PR merged.
+says what helps most and how to get a PR merged. For quick questions or to say hi, join us on
+[Discord](https://discord.gg/mUywmwHrMJ).
 
 ## The best ways to help
 

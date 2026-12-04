@@ -6,6 +6,9 @@ contact_links:
   - name: Question
     url: https://github.com/jacobsafar/mimetic/discussions/categories/q-a
     about: Ask how something works.
+  - name: Chat on Discord
+    url: https://discord.gg/mUywmwHrMJ
+    about: Talk with other people using and building Mimetic.
   - name: Security issue
     url: https://github.com/jacobsafar/mimetic/security/advisories/new
     about: Report vulnerabilities privately, not as an issue.

@@ -1,5 +1,7 @@
 # Mimetic
 
+[![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/mUywmwHrMJ)
+
 An overwatcher for your AI coding threads. Mimetic reads your Claude Code, Codex and T3 Code
 threads on your Mac, turns **your own words** into a to-do list, and checks each item off only
 when it sees the work itself: the change that does what you asked, or the build, test, install
@@ -106,7 +108,8 @@ mimetic reset --yes      # clear the ledger
 ## Contributing
 
 Bug reports, fixes and test cases are welcome; ideas start in
-[Discussions](https://github.com/jacobsafar/mimetic/discussions). See [CONTRIBUTING.md](CONTRIBUTING.md)
+[Discussions](https://github.com/jacobsafar/mimetic/discussions), and you can chat with us on
+[Discord](https://discord.gg/mUywmwHrMJ). See [CONTRIBUTING.md](CONTRIBUTING.md)
 and, for coding agents, [AGENTS.md](AGENTS.md). Security issues: [SECURITY.md](SECURITY.md).
 
 ## License
