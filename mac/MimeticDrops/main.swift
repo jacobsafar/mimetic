@@ -544,147 +544,6 @@ func chatText(pid: pid_t, at p: CGPoint) -> (String, [String]) {
 
 // MARK: - Drops
 
-func axFrame(_ el: AXUIElement) -> CGRect? {
-    guard let pv = ax(el, kAXPositionAttribute), let sv = ax(el, kAXSizeAttribute),
-          CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
-    var p = CGPoint.zero
-    var s = CGSize.zero
-    AXValueGetValue(pv as! AXValue, .cgPoint, &p)
-    AXValueGetValue(sv as! AXValue, .cgSize, &s)
-    return CGRect(origin: p, size: s)
-}
-
-let rowRoles: Set<String> = ["AXRow", "AXCell", "AXLink", "AXButton", "AXGroup", "AXListItem", "AXMenuItem", "AXRadioButton"]
-
-/// Shaped like a row in a chat list: a link, button or group about one line tall.
-func isRow(_ el: AXUIElement) -> Bool {
-    guard rowRoles.contains(axText(el, kAXRoleAttribute) ?? ""), let f = axFrame(el) else { return false }
-    return f.height >= 18 && f.height <= 90 && f.width >= 100
-}
-
-/// The first text inside an element, looked for breadth-first.
-func rowText(_ el: AXUIElement) -> String {
-    var queue = [el]
-    var n = 0
-    while !queue.isEmpty && n < 60 {
-        let e = queue.removeFirst()
-        n += 1
-        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { return String(s.prefix(200)) }
-        }
-        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
-    }
-    return ""
-}
-
-/// The chat row under a point, with its text.
-func rowAt(pid: pid_t, _ p: CGPoint) -> (AXUIElement, String)? {
-    let app = AXUIElementCreateApplication(pid)
-    var hit: AXUIElement?
-    guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success, var cur = hit else { return nil }
-    for _ in 0..<12 {
-        if axText(cur, kAXRoleAttribute) == kAXWindowRole { return nil }
-        if isRow(cur) {
-            let t = rowText(cur)
-            if !t.isEmpty { return (cur, t) }
-        }
-        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
-        cur = parent as! AXUIElement
-    }
-    return nil
-}
-
-/// Roles and sizes from the element under a point up to its window, to see why no row was found.
-func axChain(pid: pid_t, _ p: CGPoint) -> String {
-    let app = AXUIElementCreateApplication(pid)
-    var hit: AXUIElement?
-    let err = AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit)
-    guard err == .success, var cur = hit else { return "hit test failed (\(err.rawValue))" }
-    var parts: [String] = []
-    for _ in 0..<14 {
-        let role = axText(cur, kAXRoleAttribute) ?? "?"
-        let f = axFrame(cur).map { "\(Int($0.width))×\(Int($0.height))" } ?? "-"
-        parts.append("\(role) \(f)")
-        if role == kAXWindowRole { break }
-        guard let parent = ax(cur, kAXParentAttribute) else { break }
-        cur = parent as! AXUIElement
-    }
-    return parts.joined(separator: " < ")
-}
-
-/// The scrolling list a row lives in; when the row's middle leaves it, the row is out of sight.
-func clipOf(_ el: AXUIElement) -> AXUIElement? {
-    var cur = el
-    for _ in 0..<20 {
-        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
-        cur = parent as! AXUIElement
-        let role = axText(cur, kAXRoleAttribute) ?? ""
-        if role == kAXWindowRole { return nil }
-        if ["AXScrollArea", "AXList", "AXOutline", "AXTable"].contains(role) { return cur }
-    }
-    return nil
-}
-
-/// Every text inside an element (a few levels down), to match a row whose title sits beside a time or a badge.
-func rowTexts(_ el: AXUIElement) -> [String] {
-    var out: [String] = []
-    var queue = [el]
-    var n = 0
-    while !queue.isEmpty && n < 60 {
-        let e = queue.removeFirst()
-        n += 1
-        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
-            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { out.append(s) }
-        }
-        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
-    }
-    return out
-}
-
-/// A row's text is the thread's title, or the title cut short with "…", or the title with more after it.
-func sameTitle(_ a: String, _ b: String) -> Bool {
-    let x = a.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
-    let y = b.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
-    guard !x.isEmpty, !y.isEmpty else { return false }
-    if x == y { return true }
-    let short = x.count < y.count ? x : y
-    return short.count >= 8 && (x.hasPrefix(y) || y.hasPrefix(x))
-}
-
-/// Find the row that shows `text` by hit-testing down a few columns of the window, the way your
-/// eye would scan the sidebar. Much faster than walking the whole tree of an Electron app.
-/// Runs off the main thread; returns the row, its own text, and what was seen (for app-status.json).
-func findRowAlong(pid: pid_t, xs: [CGFloat], top: CGFloat, bottom: CGFloat, text: String) -> (AXUIElement, String)? {
-    guard !text.isEmpty, bottom > top else { return nil }
-    let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    var seen = Set<String>()
-    for x in xs {
-        var y = top + 8
-        while y < bottom - 4 {
-            defer { y += 10 }
-            var hit: AXUIElement?
-            guard AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit) == .success, var cur = hit else { continue }
-            for _ in 0..<12 {
-                let role = axText(cur, kAXRoleAttribute) ?? ""
-                if role == kAXWindowRole { break }
-                if isRow(cur), let f = axFrame(cur) {
-                    let key = "\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width))"
-                    if seen.insert(key).inserted, let t = rowTexts(cur).first(where: { sameTitle($0, text) }) {
-                        return (cur, t)
-                    }
-                    // skip the rest of this row
-                    y = max(y, f.maxY - 10)
-                    break
-                }
-                guard let parent = ax(cur, kAXParentAttribute) else { break }
-                cur = parent as! AXUIElement
-            }
-        }
-    }
-    return nil
-}
-
 struct Attachment: Codable {
     var threadId: String
     var title: String
@@ -694,25 +553,12 @@ struct Attachment: Codable {
     /// where the drop sits, from the window's top-left corner
     var dx: CGFloat
     var dy: CGFloat
-    /// the chat row the drop sits on (its visible text), so it follows the row when you scroll
-    var anchorText: String? = nil
-    /// where the drop sits, from the row's top-left corner
-    var ax: CGFloat? = nil
-    var ay: CGFloat? = nil
 }
 
 final class Drop {
     static let size: CGFloat = 30
-    /// smaller once it sits on a chat
+    /// smaller once it's watching a chat and sits in the tray
     static let attachedSize: CGFloat = 20
-    var anchor: AXUIElement?
-    var clip: AXUIElement?
-    var lastFind = Date.distantPast
-    /// a row search is running in the background
-    var finding = false
-    var lastCheck = Date.distantPast
-    /// why the drop is hidden right now, for app-status.json
-    var why = ""
     let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
     let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
     var attachment: Attachment?
@@ -937,6 +783,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         t.maximumNumberOfLines = 2
         t.frame = NSRect(x: 52, y: 9, width: 118, height: 32)
         bg.addSubview(t)
+        hint = t
         tray.contentView = bg
         tray.level = .floating
         tray.isMovableByWindowBackground = true
@@ -950,6 +797,27 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     var traySlot: NSPoint { NSPoint(x: tray.frame.minX + 12, y: tray.frame.midY - Drop.size / 2) }
+
+    /// A drop that's watching a chat docks in the tray, beside the one you drag. macOS has no way
+    /// to put a view inside another app's window, and a drop chasing a chat row lags and jumps.
+    var hint: NSTextField?
+    var docked: [Drop] { drops.filter { !$0.dispenser && $0.attachment != nil } }
+    let dockGap: CGFloat = 8
+
+    func dockSlot(_ i: Int) -> NSPoint {
+        NSPoint(x: tray.frame.minX + 12 + Drop.size + 12 + CGFloat(i) * (Drop.attachedSize + dockGap),
+                y: tray.frame.midY - Drop.attachedSize / 2)
+    }
+
+    /// The tray grows to the left as drops dock, keeping its right edge where it was.
+    func layoutTray() {
+        let n = docked.count
+        hint?.isHidden = n > 0
+        let w = max(176, 12 + Drop.size + 12 + CGFloat(n) * (Drop.attachedSize + dockGap) + 4)
+        guard tray.frame.width != w else { return }
+        let f = tray.frame
+        tray.setFrame(NSRect(x: f.maxX - w, y: f.minY, width: w, height: f.height), display: true)
+    }
 
     func spawnDispenser() {
         let d = Drop(dispenser: true)
@@ -985,6 +853,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // MARK: dropping
 
     func dropped(_ d: Drop) {
+        // a docked drop goes back to its place; right-click it to change the chat or detach
+        guard d.dispenser || d.attachment == nil else { return }
         let c = d.panel.frame.center
         if tray.frame.insetBy(dx: -10, dy: -10).contains(c) {
             if d.dispenser { d.panel.setFrameOrigin(traySlot) } else { remove(d) }
@@ -994,15 +864,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let wins = onscreenWindows()
         guard let w = topWindow(at: p, in: wins) else {
             if d.dispenser { d.panel.setFrameOrigin(traySlot) }
-            return
-        }
-        if var a = d.attachment, a.window == w.number {
-            // just moved along the same chat
-            a.dx = p.x - w.bounds.minX
-            a.dy = p.y - w.bounds.minY
-            pin(d, &a, pid: w.pid, at: p)
-            d.attachment = a
-            save()
             return
         }
         if d.dispenser {
@@ -1051,7 +912,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             ai.target = allow
             m.addItem(ai)
         }
-        let cancel = MenuAction { [weak self] in self?.remove(d) }
+        // cancelling a new drop removes it; a docked drop keeps its chat
+        let cancel = MenuAction { [weak self] in if d.attachment == nil { self?.remove(d) } }
         actions.append(cancel)
         let ci = NSMenuItem(title: "Cancel", action: #selector(MenuAction.fire), keyEquivalent: "")
         ci.target = cancel
@@ -1059,7 +921,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSApp.activate(ignoringOtherApps: true)
         let chose = m.popUp(positioning: nil, at: NSPoint(x: Drop.size, y: Drop.size / 2), in: d.view)
         withExtendedLifetime(actions) {}
-        if !chose { remove(d) }
+        if !chose && d.attachment == nil { remove(d) }
     }
 
     func swatch(_ t: Tone) -> NSImage {
@@ -1072,47 +934,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
-    /// Tie the drop to the chat row under it, if there is one (needs Accessibility).
-    func pin(_ d: Drop, _ a: inout Attachment, pid: pid_t, at p: CGPoint) {
-        d.anchor = nil
-        d.clip = nil
-        a.anchorText = nil
-        a.ax = nil
-        a.ay = nil
-        guard AXIsProcessTrusted() else { pinNote = "Accessibility is off, so the drop is pinned to the window"; writeStatus(); return }
-        // the row under the drop, or else the row that shows this thread's title
-        guard let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else {
-            pinNote = "No chat row under the drop, looking for \"\(a.title)\" nearby: " + axChain(pid: pid, p)
-            writeStatus()
-            return
-        }
-        d.anchor = row
-        d.clip = clipOf(row)
-        a.anchorText = text
-        // keep the drop on the row; if it was dropped off to the side, put it at the row's right end
-        let inside = f.insetBy(dx: -4, dy: -4).contains(p)
-        a.ax = inside ? p.x - f.minX : f.width - 14
-        a.ay = inside ? p.y - f.minY : f.height / 2
-        pinNote = "Pinned to the row \"\(text)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)))"
-        writeStatus()
-    }
-
     /// What the app knows about itself, for troubleshooting: ~/Library/Application Support/mimetic/app-status.json
-    var pinNote = ""
     func writeStatus() {
-        let list: [[String: Any]] = drops.filter { !$0.dispenser }.map { d in
-            ["title": d.attachment?.title ?? "", "pinned_to_row": d.attachment?.anchorText != nil, "row": d.attachment?.anchorText ?? "", "following_now": d.anchor != nil, "hidden_because": d.why]
+        let list: [[String: Any]] = docked.map { d in
+            ["title": d.attachment?.title ?? "", "thread": d.attachment?.threadId ?? "", "app": d.attachment?.owner ?? ""]
         }
-        let o: [String: Any] = ["accessibility": AXIsProcessTrusted(), "last_pin": pinNote, "drops": list, "at": ISO8601DateFormatter().string(from: Date())]
+        let o: [String: Any] = ["accessibility": AXIsProcessTrusted(), "drops": list, "at": ISO8601DateFormatter().string(from: Date())]
         if let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) {
             try? data.write(to: savePath.deletingLastPathComponent().appendingPathComponent("app-status.json"))
         }
     }
 
     func attach(_ d: Drop, _ id: String, _ title: String, _ w: Win, _ p: CGPoint) {
-        var a = Attachment(threadId: id, title: title, owner: w.owner, pid: w.pid, window: w.number, dx: p.x - w.bounds.minX, dy: p.y - w.bounds.minY)
-        pin(d, &a, pid: w.pid, at: p)
-        d.attachment = a
+        d.attachment = Attachment(threadId: id, title: title, owner: w.owner, pid: w.pid, window: w.number, dx: p.x - w.bounds.minX, dy: p.y - w.bounds.minY)
         d.setSize(Drop.attachedSize)
         d.view.tone = Tone.of(threads[id]?.state)
         save()
@@ -1176,7 +1010,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let change = MenuAction { [weak self] in
             guard let self else { return }
             let p = toCG(d.panel.frame.center)
-            if let w = onscreenWindows().first(where: { $0.number == a.window }) {
+            let wins = onscreenWindows()
+            if let w = wins.first(where: { $0.number == a.window }) ?? wins.first(where: { $0.layer == 0 && $0.owner == a.owner }) {
                 Task { @MainActor in
                     let cands = await Daemon.match(title: "", app: w.owner, texts: []) ?? []
                     self.pick(d, w, p, cands, note: "Watch which thread instead?")
@@ -1204,101 +1039,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         NSMenu.popUpContextMenu(m, with: e, for: d.view)
     }
 
-    // MARK: keeping drops on their chats
+    // MARK: the tray
 
     func animate() {
         for d in drops where d.panel.isVisible { d.view.phase += 0.08 }
     }
 
-    func findInBackground(_ d: Drop, _ a: Attachment, _ w: Win) {
-        d.finding = true
-        d.lastFind = Date()
-        let text = a.anchorText ?? a.title
-        let b = w.bounds
-        // the drop's own column first, then the usual places a sidebar sits
-        let xs = [b.minX + a.dx, b.minX + 80, b.minX + 160, b.minX + 240].filter { $0 > b.minX && $0 < b.maxX }
-        DispatchQueue.global(qos: .userInitiated).async {
-            let t0 = Date()
-            let found = findRowAlong(pid: a.pid, xs: xs, top: b.minY, bottom: b.maxY, text: text)
-            let ms = Int(Date().timeIntervalSince(t0) * 1000)
-            DispatchQueue.main.async { [weak self] in
-                guard let self else { return }
-                d.finding = false
-                guard d.attachment?.threadId == a.threadId else { return }
-                guard let (row, t) = found, let f = axFrame(row) else {
-                    self.pinNote = "Looked for the row \"\(text)\" in \(a.owner) (\(ms) ms), not in sight yet"
-                    self.writeStatus()
-                    return
-                }
-                d.anchor = row
-                d.clip = clipOf(row)
-                if d.attachment?.anchorText == nil {
-                    var c = a
-                    c.anchorText = t
-                    c.ax = f.width - 14
-                    c.ay = f.height / 2
-                    d.attachment = c
-                    self.save()
-                }
-                self.pinNote = "Following the row \"\(t)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)), found in \(ms) ms)"
-                self.writeStatus()
-            }
-        }
-    }
-
     func track() {
-        let wins = onscreenWindows()
+        layoutTray()
+        let dock = docked
         for d in drops {
+            guard on else { d.panel.orderOut(nil); continue }
+            if d.view.dragging { continue }
             if d.dispenser {
-                if on && !d.view.dragging {
-                    d.panel.setFrameOrigin(traySlot)
-                    d.panel.orderFrontRegardless()
-                } else if !on {
-                    d.panel.orderOut(nil)
-                }
+                d.panel.setFrameOrigin(traySlot)
+            } else if let i = dock.firstIndex(where: { $0 === d }) {
+                d.panel.setFrameOrigin(dockSlot(i))
+            } else {
+                // still matching or being picked: stays where it was dropped
                 continue
             }
-            guard let a = d.attachment, !d.view.dragging else { continue }
-            guard on, let w = wins.first(where: { $0.number == a.window }) else {
-                d.panel.orderOut(nil)
-                d.why = on ? "\(a.owner)'s window isn't on screen" : "drops are off"
-                continue
-            }
-            d.why = ""
-            var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
-            // on a chat row: follow the row, and hide while it's scrolled out of sight
-            // no row yet (dropped beside it, or saved before rows were tracked), or the row was rebuilt
-            // after a scroll: look for it by its text in the background, then follow it
-            if AXIsProcessTrusted(), d.anchor == nil, !d.finding,
-               Date().timeIntervalSince(d.lastFind) > (a.anchorText == nil ? 4 : 1) {
-                findInBackground(d, a, w)
-            }
-            if a.anchorText != nil, AXIsProcessTrusted() {
-                // lists reuse their rows when they scroll: make sure this one still shows our thread
-                if let row = d.anchor, Date().timeIntervalSince(d.lastCheck) > 1 {
-                    d.lastCheck = Date()
-                    if !rowTexts(row).contains(where: { sameTitle($0, a.anchorText ?? "") }) { d.anchor = nil }
-                }
-                guard let row = d.anchor, let f = axFrame(row), f.width > 0, f.height > 0 else {
-                    d.anchor = nil
-                    d.panel.orderOut(nil)
-                    continue
-                }
-                let mid = CGPoint(x: f.midX, y: f.midY)
-                if !w.bounds.contains(mid) || (d.clip.flatMap(axFrame).map { !$0.contains(mid) } ?? false) {
-                    d.panel.orderOut(nil)
-                    continue
-                }
-                p = CGPoint(x: f.minX + min(a.ax ?? f.width - 14, f.width - 4), y: f.minY + min(a.ay ?? f.height / 2, f.height - 4))
-            }
-            // only when that chat is the window you'd see at that spot
-            guard topWindow(at: p, in: wins)?.number == w.number else {
-                d.panel.orderOut(nil)
-                continue
-            }
-            let c = toCocoa(p)
-            let half = d.panel.frame.width / 2
-            d.panel.setFrameOrigin(NSPoint(x: c.x - half, y: c.y - half))
             d.panel.orderFrontRegardless()
         }
         if on { tray.orderFrontRegardless() } else { tray.orderOut(nil) }
@@ -1380,8 +1140,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let data = try? Data(contentsOf: savePath), let list = try? JSONDecoder().decode([Attachment].self, from: data) else { return }
         let wins = onscreenWindows()
         for var a in list {
-            if !wins.contains(where: { $0.number == a.window }) {
-                guard let w = wins.first(where: { $0.layer == 0 && $0.owner == a.owner }) else { continue }
+            if !wins.contains(where: { $0.number == a.window }), let w = wins.first(where: { $0.layer == 0 && $0.owner == a.owner }) {
                 a.window = w.number
                 a.pid = w.pid
             }
