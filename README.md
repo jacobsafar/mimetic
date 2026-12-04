@@ -2,7 +2,9 @@
 
 [![Discord](https://img.shields.io/badge/chat-Discord-5865F2?logo=discord&logoColor=white)](https://discord.gg/mUywmwHrMJ)
 
-An overwatcher for your AI coding threads. Mimetic reads your Claude Code, Codex and T3 Code
+"Did the agent do everything I asked of it?" Mimetic makes sure that answer is yes.
+
+Mimetic reads your Claude Code, Codex and T3 Code
 threads on your Mac, turns **your own words** into a to-do list, and checks each item off only
 when it sees the work itself: the change that does what you asked, or the build, test, install
 or PR you asked for. When an agent stops with work still open, Mimetic drafts what you'd say to push it
