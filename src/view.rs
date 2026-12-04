@@ -42,13 +42,18 @@ pub struct ThreadView {
     pub draft: Option<String>,
     pub verdicts: Vec<Verdict>,
     pub seen: Vec<Seen>,
+    /// the thread that started this one, when it's a sub-agent
+    pub parent: Option<String>,
+    /// sub-agents this thread started
+    pub subagents: Vec<String>,
 }
 
 /// Threads quiet for longer than `days` are left out. With `all` false, only the threads you
 /// attached a drop to are listed (you choose what Mimetic watches); matching uses every thread.
 pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     let now = Utc::now();
-    let watched = e.ledger.watched()?;
+    // a chat you attached brings its sub-agents along
+    let watched = e.watched_all();
     let mut threads = Vec::new();
     for t in e.ledger.threads()? {
         if !all && !watched.contains(&t.id) {
@@ -68,7 +73,10 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
             .get(&t.id)
             .map(|q| q.iter().rev().take(150).cloned().collect())
             .unwrap_or_default();
-        threads.push(view(t, seen, &e.counts, e.t3.get(&tid), last, now));
+        let mut v = view(t, seen, &e.counts, e.t3.get(&tid), last, now);
+        v.parent = e.parent_of(&tid);
+        v.subagents = e.children(&tid);
+        threads.push(v);
     }
     Ok(State {
         mode: Mode {
@@ -185,6 +193,8 @@ fn view(
             .filter(|x| x.status != "dropped")
             .collect(),
         seen,
+        parent: None,
+        subagents: vec![],
     }
 }
 

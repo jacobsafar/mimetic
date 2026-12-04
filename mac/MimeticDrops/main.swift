@@ -21,6 +21,7 @@ struct Todo: Decodable { let id: Int64; let text: String; let status: String }
 struct ThreadInfo: Decodable {
     let id: String; let title: String; let app: String; let state: String; let why: String
     let todos: [Todo]; let done: Int; let draft: String?
+    let subagents: [String]?
 }
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
@@ -49,6 +50,15 @@ enum Daemon {
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
+        _ = try? await session.data(for: req)
+    }
+
+    static func setTodo(_ id: Int64, done: Bool) async {
+        guard let u = URL(string: "\(base)/api/todo") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "done": done])
         _ = try? await session.data(for: req)
     }
 
@@ -509,6 +519,24 @@ func rowAt(pid: pid_t, _ p: CGPoint) -> (AXUIElement, String)? {
     return nil
 }
 
+/// Roles and sizes from the element under a point up to its window, to see why no row was found.
+func axChain(pid: pid_t, _ p: CGPoint) -> String {
+    let app = AXUIElementCreateApplication(pid)
+    var hit: AXUIElement?
+    let err = AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit)
+    guard err == .success, var cur = hit else { return "hit test failed (\(err.rawValue))" }
+    var parts: [String] = []
+    for _ in 0..<14 {
+        let role = axText(cur, kAXRoleAttribute) ?? "?"
+        let f = axFrame(cur).map { "\(Int($0.width))×\(Int($0.height))" } ?? "-"
+        parts.append("\(role) \(f)")
+        if role == kAXWindowRole { break }
+        guard let parent = ax(cur, kAXParentAttribute) else { break }
+        cur = parent as! AXUIElement
+    }
+    return parts.joined(separator: " < ")
+}
+
 /// The scrolling list a row lives in; when the row's middle leaves it, the row is out of sight.
 func clipOf(_ el: AXUIElement) -> AXUIElement? {
     var cur = el
@@ -522,25 +550,62 @@ func clipOf(_ el: AXUIElement) -> AXUIElement? {
     return nil
 }
 
-/// Find a row again by its text, after the app rebuilt its list (scrolling, switching chats).
-func findRow(pid: pid_t, text: String) -> AXUIElement? {
-    guard !text.isEmpty else { return nil }
-    let app = AXUIElementCreateApplication(pid)
-    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
-    var queue = (ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+/// Every text inside an element (a few levels down), to match a row whose title sits beside a time or a badge.
+func rowTexts(_ el: AXUIElement) -> [String] {
+    var out: [String] = []
+    var queue = [el]
     var n = 0
-    while !queue.isEmpty && n < 4000 {
+    while !queue.isEmpty && n < 60 {
         let e = queue.removeFirst()
         n += 1
-        if [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains(where: { axText(e, $0)?.trimmingCharacters(in: .whitespacesAndNewlines) == text }) {
-            var cur = e
+        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { out.append(s) }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return out
+}
+
+/// A row's text is the thread's title, or the title cut short with "…", or the title with more after it.
+func sameTitle(_ a: String, _ b: String) -> Bool {
+    let x = a.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
+    let y = b.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: " .…\n\t"))
+    guard !x.isEmpty, !y.isEmpty else { return false }
+    if x == y { return true }
+    let short = x.count < y.count ? x : y
+    return short.count >= 8 && (x.hasPrefix(y) || y.hasPrefix(x))
+}
+
+/// Find the row that shows `text` by hit-testing down a few columns of the window, the way your
+/// eye would scan the sidebar. Much faster than walking the whole tree of an Electron app.
+/// Runs off the main thread; returns the row, its own text, and what was seen (for app-status.json).
+func findRowAlong(pid: pid_t, xs: [CGFloat], top: CGFloat, bottom: CGFloat, text: String) -> (AXUIElement, String)? {
+    guard !text.isEmpty, bottom > top else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var seen = Set<String>()
+    for x in xs {
+        var y = top + 8
+        while y < bottom - 4 {
+            defer { y += 10 }
+            var hit: AXUIElement?
+            guard AXUIElementCopyElementAtPosition(app, Float(x), Float(y), &hit) == .success, var cur = hit else { continue }
             for _ in 0..<12 {
-                if isRow(cur) && rowText(cur) == text { return cur }
+                let role = axText(cur, kAXRoleAttribute) ?? ""
+                if role == kAXWindowRole { break }
+                if isRow(cur), let f = axFrame(cur) {
+                    let key = "\(Int(f.minX)),\(Int(f.minY)),\(Int(f.width))"
+                    if seen.insert(key).inserted, let t = rowTexts(cur).first(where: { sameTitle($0, text) }) {
+                        return (cur, t)
+                    }
+                    // skip the rest of this row
+                    y = max(y, f.maxY - 10)
+                    break
+                }
                 guard let parent = ax(cur, kAXParentAttribute) else { break }
                 cur = parent as! AXUIElement
             }
         }
-        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
     }
     return nil
 }
@@ -568,6 +633,11 @@ final class Drop {
     var anchor: AXUIElement?
     var clip: AXUIElement?
     var lastFind = Date.distantPast
+    /// a row search is running in the background
+    var finding = false
+    var lastCheck = Date.distantPast
+    /// why the drop is hidden right now, for app-status.json
+    var why = ""
     let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
     let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
     var attachment: Attachment?
@@ -915,12 +985,34 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         a.anchorText = nil
         a.ax = nil
         a.ay = nil
-        guard AXIsProcessTrusted(), let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else { return }
+        guard AXIsProcessTrusted() else { pinNote = "Accessibility is off, so the drop is pinned to the window"; writeStatus(); return }
+        // the row under the drop, or else the row that shows this thread's title
+        guard let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else {
+            pinNote = "No chat row under the drop, looking for \"\(a.title)\" nearby: " + axChain(pid: pid, p)
+            writeStatus()
+            return
+        }
         d.anchor = row
         d.clip = clipOf(row)
         a.anchorText = text
-        a.ax = p.x - f.minX
-        a.ay = p.y - f.minY
+        // keep the drop on the row; if it was dropped off to the side, put it at the row's right end
+        let inside = f.insetBy(dx: -4, dy: -4).contains(p)
+        a.ax = inside ? p.x - f.minX : f.width - 14
+        a.ay = inside ? p.y - f.minY : f.height / 2
+        pinNote = "Pinned to the row \"\(text)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)))"
+        writeStatus()
+    }
+
+    /// What the app knows about itself, for troubleshooting: ~/Library/Application Support/mimetic/app-status.json
+    var pinNote = ""
+    func writeStatus() {
+        let list: [[String: Any]] = drops.filter { !$0.dispenser }.map { d in
+            ["title": d.attachment?.title ?? "", "pinned_to_row": d.attachment?.anchorText != nil, "row": d.attachment?.anchorText ?? "", "following_now": d.anchor != nil, "hidden_because": d.why]
+        }
+        let o: [String: Any] = ["accessibility": AXIsProcessTrusted(), "last_pin": pinNote, "drops": list, "at": ISO8601DateFormatter().string(from: Date())]
+        if let data = try? JSONSerialization.data(withJSONObject: o, options: [.prettyPrinted, .sortedKeys]) {
+            try? data.write(to: savePath.deletingLastPathComponent().appendingPathComponent("app-status.json"))
+        }
     }
 
     func attach(_ d: Drop, _ id: String, _ title: String, _ w: Win, _ p: CGPoint) {
@@ -960,6 +1052,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         pop.behavior = .transient
         pop.contentViewController = NSHostingController(rootView: Card(
             thread: threads[a.threadId], fallback: a.title, up: daemonUp,
+            subagents: (threads[a.threadId]?.subagents ?? []).compactMap { threads[$0] },
             open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
             detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } }
         ))
@@ -1000,6 +1093,42 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for d in drops where d.panel.isVisible { d.view.phase += 0.08 }
     }
 
+    func findInBackground(_ d: Drop, _ a: Attachment, _ w: Win) {
+        d.finding = true
+        d.lastFind = Date()
+        let text = a.anchorText ?? a.title
+        let b = w.bounds
+        // the drop's own column first, then the usual places a sidebar sits
+        let xs = [b.minX + a.dx, b.minX + 80, b.minX + 160, b.minX + 240].filter { $0 > b.minX && $0 < b.maxX }
+        DispatchQueue.global(qos: .userInitiated).async {
+            let t0 = Date()
+            let found = findRowAlong(pid: a.pid, xs: xs, top: b.minY, bottom: b.maxY, text: text)
+            let ms = Int(Date().timeIntervalSince(t0) * 1000)
+            DispatchQueue.main.async { [weak self] in
+                guard let self else { return }
+                d.finding = false
+                guard d.attachment?.threadId == a.threadId else { return }
+                guard let (row, t) = found, let f = axFrame(row) else {
+                    self.pinNote = "Looked for the row \"\(text)\" in \(a.owner) (\(ms) ms), not in sight yet"
+                    self.writeStatus()
+                    return
+                }
+                d.anchor = row
+                d.clip = clipOf(row)
+                if d.attachment?.anchorText == nil {
+                    var c = a
+                    c.anchorText = t
+                    c.ax = f.width - 14
+                    c.ay = f.height / 2
+                    d.attachment = c
+                    self.save()
+                }
+                self.pinNote = "Following the row \"\(t)\" (\(axText(row, kAXRoleAttribute) ?? "?"), \(Int(f.width))×\(Int(f.height)), found in \(ms) ms)"
+                self.writeStatus()
+            }
+        }
+    }
+
     func track() {
         let wins = onscreenWindows()
         for d in drops {
@@ -1015,14 +1144,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             guard let a = d.attachment, !d.view.dragging else { continue }
             guard on, let w = wins.first(where: { $0.number == a.window }) else {
                 d.panel.orderOut(nil)
+                d.why = on ? "\(a.owner)'s window isn't on screen" : "drops are off"
                 continue
             }
+            d.why = ""
             var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
             // on a chat row: follow the row, and hide while it's scrolled out of sight
+            // no row yet (dropped beside it, or saved before rows were tracked), or the row was rebuilt
+            // after a scroll: look for it by its text in the background, then follow it
+            if AXIsProcessTrusted(), d.anchor == nil, !d.finding,
+               Date().timeIntervalSince(d.lastFind) > (a.anchorText == nil ? 4 : 1) {
+                findInBackground(d, a, w)
+            }
             if a.anchorText != nil, AXIsProcessTrusted() {
-                if d.anchor == nil, Date().timeIntervalSince(d.lastFind) > 1.5 {
-                    d.lastFind = Date()
-                    if let row = findRow(pid: a.pid, text: a.anchorText ?? "") { d.anchor = row; d.clip = clipOf(row) }
+                // lists reuse their rows when they scroll: make sure this one still shows our thread
+                if let row = d.anchor, Date().timeIntervalSince(d.lastCheck) > 1 {
+                    d.lastCheck = Date()
+                    if !rowTexts(row).contains(where: { sameTitle($0, a.anchorText ?? "") }) { d.anchor = nil }
                 }
                 guard let row = d.anchor, let f = axFrame(row), f.width > 0, f.height > 0 else {
                     d.anchor = nil
@@ -1062,6 +1200,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
             }
             if wasUp != daemonUp || s != nil { rebuildMenu() }
+            writeStatus()
         }
     }
 
@@ -1093,6 +1232,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let ids = list.map(\.threadId)
         Task { await Daemon.setWatched(ids) }
         if let data = try? JSONEncoder().encode(list) { try? data.write(to: savePath) }
+        writeStatus()
     }
 
     /// Window numbers change when an app restarts, so a saved drop goes back on that app's
@@ -1122,8 +1262,33 @@ struct Card: View {
     let thread: ThreadInfo?
     let fallback: String
     let up: Bool
+    let subagents: [ThreadInfo]
     let open: () -> Void
     let detach: () -> Void
+    @State private var marked: [Int64: String] = [:]
+    @State private var showDone = false
+
+    func status(_ x: Todo) -> String { marked[x.id] ?? x.status }
+
+    /// One to-do; its circle marks it done or not done (you decide, and Mimetic keeps it).
+    func row(_ x: Todo) -> some View {
+        let st = status(x)
+        return HStack(alignment: .top, spacing: 7) {
+            Button {
+                let done = st != "done"
+                marked[x.id] = done ? "done" : "open"
+                Task { await Daemon.setTodo(x.id, done: done) }
+            } label: {
+                Image(systemName: st == "done" ? "checkmark.circle.fill" : st == "claimed" ? "circle.dashed" : "circle")
+                    .foregroundColor(st == "done" ? .green : st == "claimed" ? .blue : .secondary)
+            }
+            .buttonStyle(.plain)
+            .help(st == "done" ? "Mark not done" : "Mark done")
+            Text(x.text).font(.callout).foregroundColor(st == "done" ? .secondary : .primary)
+                .strikethrough(st == "done")
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -1133,15 +1298,33 @@ struct Card: View {
                 if t.todos.isEmpty {
                     Text("No to-dos from your words yet.").font(.callout).foregroundColor(.secondary)
                 } else {
-                    Text("TO-DOS · \(t.done) OF \(t.todos.count) DONE").font(.caption2).foregroundColor(.secondary)
-                    ForEach(Array(t.todos.prefix(8)), id: \.id) { x in
-                        HStack(alignment: .top, spacing: 7) {
-                            Image(systemName: x.status == "done" ? "checkmark.circle.fill" : x.status == "claimed" ? "circle.dashed" : "circle")
-                                .foregroundColor(x.status == "done" ? .green : x.status == "claimed" ? .blue : .secondary)
-                            Text(x.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                    let open = t.todos.filter { status($0) != "done" }
+                    let done = t.todos.filter { status($0) == "done" }
+                    Text("TO-DOS · \(done.count) OF \(t.todos.count) DONE · CLICK A CIRCLE TO MARK IT").font(.caption2).foregroundColor(.secondary)
+                    ForEach(Array(open.prefix(10)), id: \.id) { x in row(x) }
+                    if open.count > 10 { Text("and \(open.count - 10) more").font(.caption).foregroundColor(.secondary) }
+                    if !done.isEmpty {
+                        DisclosureGroup("Done · \(done.count)", isExpanded: $showDone) {
+                            VStack(alignment: .leading, spacing: 6) {
+                                ForEach(done, id: \.id) { x in row(x) }
+                            }
+                            .padding(.top, 4)
+                        }
+                        .font(.callout)
+                    }
+                }
+                if !subagents.isEmpty {
+                    let left = subagents.filter { s in s.todos.contains { $0.status != "done" } }
+                    Text("SUB-AGENTS · \(subagents.count - left.count) OF \(subagents.count) FINISHED").font(.caption2).foregroundColor(.secondary)
+                    ForEach(subagents, id: \.id) { s in
+                        let n = s.todos.filter { $0.status != "done" }.count
+                        HStack(spacing: 7) {
+                            Circle().fill(Color(nsColor: Tone.of(s.state).stops[2])).frame(width: 9, height: 9)
+                            Text(s.title).font(.callout).lineLimit(1)
+                            Spacer()
+                            Text(n == 0 ? (s.todos.isEmpty ? "no asks" : "done") : "\(n) left").font(.caption).foregroundColor(.secondary)
                         }
                     }
-                    if t.todos.count > 8 { Text("and \(t.todos.count - 8) more").font(.caption).foregroundColor(.secondary) }
                 }
                 if let draft = t.draft, t.state != "done" {
                     Text("WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)

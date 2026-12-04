@@ -123,7 +123,7 @@ async fn stop_hook_payload_triggers_a_verdict() {
 }
 
 #[tokio::test]
-async fn relayed_agent_briefs_are_not_your_todos() {
+async fn an_agents_brief_gives_that_thread_its_todos_not_you() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("sub.jsonl");
     let brief = "[T3 Code: the agent in T3 thread Sprout Game sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
@@ -134,10 +134,19 @@ async fn relayed_agent_briefs_are_not_your_todos() {
         .await
         .unwrap();
     let t = &e.ledger.threads().unwrap()[0];
-    assert!(t.todos.is_empty(), "{:?}", t.todos);
+    // what the agent asked for is the sub-agent's to-do list; the thread is marked as the agent's
+    let texts: Vec<&str> = t.todos.iter().map(|x| x.text.as_str()).collect();
+    assert_eq!(texts, vec!["Draw the sprout tiles"], "{texts:?}");
     assert_eq!(t.origin, "agent");
     assert_eq!(t.title.as_deref(), Some("Draw the sprout tiles"));
-    assert_eq!(e.seen["sub-1"][0].verdict, "brief");
+    assert_eq!(e.seen["sub-1"][0].verdict, "to-dos");
+    // and it never shows up when you pick a chat to drop on
+    let req = mimetic::view::MatchRequest {
+        texts: vec!["Draw the sprout tiles".into()],
+        window_title: String::new(),
+        app: String::new(),
+    };
+    assert!(mimetic::view::match_chat(&e, &req).unwrap().is_empty());
 }
 
 #[tokio::test]
@@ -406,7 +415,7 @@ async fn the_judges_answer_replaces_the_guesswork() {
         "{prompt}"
     );
     let n = ids.len();
-    // 1: done on the passing test run (line 6); 2: claimed with a made-up line stays as it was;
+    // 1: done on the passing test run (line 6); 2: "done" citing a line it never saw;
     // last: not a to-do at all
     let answer = format!(
         "Sure:\n```json\n[{{\"id\":1,\"status\":\"done\",\"line\":6,\"why\":\"tests passed\"}},{{\"id\":2,\"status\":\"done\",\"line\":999}},{{\"id\":{n},\"status\":\"not_a_todo\"}}]\n```"
@@ -422,7 +431,11 @@ async fn the_judges_answer_replaces_the_guesswork() {
         "{:?}",
         after[0].evidence
     );
-    assert_eq!(after[1].status, before[1].status);
+    // a claim the judge cites from a line it was never shown is not kept
+    assert_eq!(
+        (before[1].status.as_str(), after[1].status.as_str()),
+        ("claimed", "open")
+    );
     assert_eq!(after[n - 1].status, "dropped");
     let v = mimetic::view::state(&e, 7, true).unwrap();
     let shown = serde_json::to_value(&v).unwrap()["threads"][0]["todos"]
@@ -430,4 +443,269 @@ async fn the_judges_answer_replaces_the_guesswork() {
         .unwrap()
         .len();
     assert_eq!(shown, n - 1);
+}
+
+#[tokio::test]
+async fn what_you_mark_by_hand_stays() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let id = e.ledger.threads().unwrap()[0].id.clone();
+    let todos = e.ledger.todos(&id).unwrap();
+    let open = todos.iter().find(|t| t.status == "open").unwrap().id;
+    let done = todos.iter().find(|t| t.status == "done").unwrap().id;
+    e.ledger.mark_by_you(open, true).unwrap();
+    e.ledger.mark_by_you(done, false).unwrap();
+    // the judge says otherwise; your marks win
+    let (_, ids) = e.review_prompt(&id).unwrap().unwrap();
+    let n = |x: i64| ids.iter().position(|i| *i == x).unwrap() + 1;
+    let answer = format!(
+        "[{{\"id\":{},\"status\":\"open\"}},{{\"id\":{},\"status\":\"done\",\"line\":6}}]",
+        n(open),
+        n(done)
+    );
+    e.apply_review(&id, &ids, &answer, "claude").unwrap();
+    let after = e.ledger.todos(&id).unwrap();
+    let st = |x: i64| after.iter().find(|t| t.id == x).unwrap().status.clone();
+    assert_eq!(
+        (st(open), st(done)),
+        ("done".to_string(), "open".to_string())
+    );
+    assert!(after.iter().find(|t| t.id == open).unwrap().by_you());
+}
+
+#[tokio::test]
+async fn a_watched_chats_sub_agents_are_watched_too() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p-1.jsonl");
+    let sub_dir = dir.path().join("p-1").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-a1.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-1","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Build the settings page and add dark mode"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-1","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Add the dark mode toggle to the settings page. Write a test for it."}}))
+            + &mk(serde_json::json!({"type":"assistant","sessionId":"p-1","isSidechain":true,"timestamp":"2026-12-02T10:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Working on the toggle."}]}})),
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+        .await
+        .unwrap();
+    e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+        .await
+        .unwrap();
+    let kid = "p-1/agent-a1".to_string();
+    // the brief is the sub-agent's to-dos; the parent keeps only yours
+    let parent_todos: Vec<String> = e
+        .ledger
+        .todos("p-1")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    let kid_todos: Vec<String> = e
+        .ledger
+        .todos(&kid)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(
+        parent_todos.iter().all(|t| !t.contains("toggle")),
+        "{parent_todos:?}"
+    );
+    assert!(
+        kid_todos.iter().any(|t| t.contains("dark mode toggle")),
+        "{kid_todos:?}"
+    );
+    // drop on the parent: the sub-agent comes along, nested under it
+    e.ledger.set_watched(&["p-1".to_string()]).unwrap();
+    assert_eq!(e.children("p-1"), vec![kid.clone()]);
+    assert!(e.watched_all().contains(&kid));
+    let v = serde_json::to_value(mimetic::view::state(&e, 7, false).unwrap()).unwrap();
+    let ts = v["threads"].as_array().unwrap();
+    let k = ts
+        .iter()
+        .find(|t| t["id"] == kid.as_str())
+        .expect("sub-agent listed");
+    assert_eq!(k["parent"], "p-1");
+    let p = ts.iter().find(|t| t["id"] == "p-1").unwrap();
+    assert_eq!(p["subagents"][0], kid.as_str());
+}
+
+#[tokio::test]
+async fn a_sub_agent_read_before_briefs_counted_is_read_again_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let parent = dir.path().join("p-2.jsonl");
+    let sub_dir = dir.path().join("p-2").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-b2.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-2","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Ship the billing page"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-2","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Add the invoice table to the billing page."}}))
+            + &mk(serde_json::json!({"type":"assistant","sessionId":"p-2","isSidechain":true,"timestamp":"2026-12-02T10:02:00Z","message":{"role":"assistant","content":[{"type":"text","text":"Working on the table."}]}})),
+    )
+    .unwrap();
+    let kid = "p-2/agent-b2";
+    {
+        let mut e = Engine::new(
+            Ledger::open(&db).unwrap(),
+            Extractor::Heuristic,
+            Judge::Heuristic,
+        );
+        e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+            .await
+            .unwrap();
+        e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+            .await
+            .unwrap();
+    }
+    // an older Mimetic read the brief and kept nothing from it
+    {
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute("DELETE FROM todos WHERE thread_id=?1", [kid])
+            .unwrap();
+        c.execute("DELETE FROM prompts WHERE thread_id=?1", [kid])
+            .unwrap();
+    }
+    let mut e = Engine::new(
+        Ledger::open(&db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    );
+    e.ledger.set_watched(&["p-2".to_string()]).unwrap();
+    assert!(e.ledger.todos(kid).unwrap().is_empty());
+    assert_eq!(e.catch_up().await.unwrap(), 1);
+    let todos: Vec<String> = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(
+        todos.iter().any(|t| t.contains("invoice table")),
+        "{todos:?}"
+    );
+    // what it saw isn't doubled, and it's read again only once
+    let seen = e.seen.get(kid).map(|q| q.len()).unwrap_or(0);
+    assert!(seen <= 2, "{seen}");
+    assert_eq!(e.catch_up().await.unwrap(), 0);
+    // the parent you dropped on is never read again this way
+    assert_eq!(e.ledger.todos("p-2").unwrap().len(), 1);
+}
+
+#[tokio::test]
+async fn working_rules_already_in_the_ledger_are_cleared_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    {
+        let l = Ledger::open(&db).unwrap();
+        l.add_todo("p/agent-1", None, "Use your OWN build folder")
+            .unwrap();
+        l.add_todo("p/agent-1", None, "Draw the iron tiles")
+            .unwrap();
+        l.add_todo("p/agent-1", None, "Monthly and annual plans")
+            .unwrap();
+        let mine = l
+            .add_todo("p/agent-1", None, "Keep the old header")
+            .unwrap();
+        l.mark_by_you(mine, true).unwrap();
+    }
+    // a ledger from before version 5
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=4")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("p/agent-1")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            "Draw the iron tiles",
+            "Monthly and annual plans",
+            "Keep the old header"
+        ]
+    );
+}
+
+fn engine_at(db: &std::path::Path) -> Engine {
+    Engine::new(
+        Ledger::open(db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    )
+}
+
+#[tokio::test]
+async fn the_judge_keeps_only_what_a_sub_agent_must_deliver() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p-3.jsonl");
+    let sub_dir = dir.path().join("p-3").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let sub = sub_dir.join("agent-c3.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    std::fs::write(&parent, mk(serde_json::json!({"type":"user","sessionId":"p-3","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Make the garden art"}}))).unwrap();
+    std::fs::write(
+        &sub,
+        mk(serde_json::json!({"type":"user","sessionId":"p-3","isSidechain":true,"cwd":"/Users/you/acme","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Draw the iron hook.\nUse the line recipe colours so it fits the palette.\nNever skip ahead.\nThe garden has three mini games; build them on the green."}})),
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &parent.to_string_lossy())
+        .await
+        .unwrap();
+    e.ingest_file(Harness::Claude, &sub.to_string_lossy())
+        .await
+        .unwrap();
+    let kid = "p-3/agent-c3";
+    let hook = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.text == "Draw the iron hook")
+        .unwrap();
+    e.ledger.set_todo(hook.id, "claimed", &[]).unwrap();
+    // the parent you typed in has no brief to read
+    assert!(e.brief_prompt("p-3").unwrap().is_none());
+    let q = e
+        .brief_prompt(kid)
+        .unwrap()
+        .expect("a sub-agent's brief is read");
+    assert!(q.contains("Never skip ahead"), "{q}");
+    let answer = r#"["Draw the iron hook", "Build three mini games on the green"]"#;
+    e.apply_brief(kid, answer, "claude").unwrap();
+    let left: Vec<(String, String)> = e
+        .ledger
+        .todos(kid)
+        .unwrap()
+        .into_iter()
+        .filter(|t| t.status != "dropped")
+        .map(|t| (t.text, t.status))
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            ("Draw the iron hook".to_string(), "claimed".to_string()),
+            (
+                "Build three mini games on the green".to_string(),
+                "open".to_string()
+            ),
+        ]
+    );
+    // read once
+    assert!(e.brief_prompt(kid).unwrap().is_none());
 }

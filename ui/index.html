@@ -65,6 +65,14 @@ button.ag:hover b{text-decoration:underline;text-underline-offset:3px}
 .evi div{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px}
 .evi b{color:#e6e9ec;font-weight:500;white-space:nowrap}
 .evi span{overflow-wrap:anywhere}
+.evi .mark{align-self:flex-start;margin-top:2px;font:inherit;font-size:11.5px;color:#e6e9ec;background:#2e3338;border:1px solid #3a4046;border-radius:6px;padding:3px 9px;cursor:pointer}
+.evi .mark:hover{background:#383e44}
+.donebox{margin-top:4px}
+.donebox>summary{cursor:pointer;list-style:none;font-size:12px;color:var(--winm);padding:4px 0}
+.donebox>summary::-webkit-details-marker{display:none}
+.donebox>summary::before{content:"▸ ";display:inline-block;width:12px}
+.donebox[open]>summary::before{content:"▾ "}
+.donebox .todos{margin-top:6px}
 .sum{margin:0;color:#e3e6e9;font-size:12.5px;line-height:1.45}
 .sec{font-size:11.5px;color:#6b737c;margin-top:4px}
 .seen{border:1px solid #262a30;border-radius:10px}
@@ -103,7 +111,7 @@ const fname=p=>(p||"").split("/").pop();
 function ago(ts){if(!ts)return"";const s=(Date.now()-new Date(ts))/1000;if(isNaN(s))return"";if(s<60)return"just now";if(s<3600)return Math.floor(s/60)+" min ago";if(s<86400)return Math.floor(s/3600)+" h ago";return Math.floor(s/86400)+" d ago"}
 function time(ts){const d=new Date(ts);return isNaN(d)?"":d.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}
 
-let data=null,sel=null,lineTone=null,doneOpen=false,openSet=new Set(),seenOpen=false;
+let data=null,sel=null,lineTone=null,doneOpen=false,openSet=new Set(),seenOpen=false,doneTodosOpen=false;
 try{sel=location.hash.startsWith("#t=")?decodeURIComponent(location.hash.slice(3)):null;doneOpen=localStorage.getItem("mimetic.doneOpen")==="1"}catch(e){}
 
 const stage=$("stage");
@@ -167,7 +175,8 @@ function layout(){
 requestAnimationFrame(layout);
 
 async function poll(){
-  try{data=await (await fetch("/api/state")).json();$("foot").classList.remove("off")}
+  // sub-agents of your chats come along, shown inside their parent rather than as drops of their own
+  try{data=await (await fetch("/api/state")).json();data.all=data.threads;data.threads=data.all.filter(t=>!t.parent||!data.all.some(p=>p.id===t.parent));$("foot").classList.remove("off")}
   catch(e){$("foot")&&$("foot").classList.add("off");return}
   syncBeads();renderFoot();renderPanel();
 }
@@ -183,10 +192,33 @@ function renderFoot(){
 function todoHTML(t,x){
   const k=t.id+":"+x.id,done=x.status==="done";
   const label=done?"proof ▾":x.status==="claimed"?"claimed ▾":"details ▾";
-  const ev=x.evidence.map(e=>`<div><b>${e.note.startsWith("claimed:")?"Agent said":"Proof"}</b><span>${esc(e.note.replace(/^claimed:\s*/,""))} <span style="color:#6b737c">· ${esc(fname(e.at.path))}, line ${e.at.line}</span></span></div>`).join("");
-  const body=done?`<p class="sum">Checked off because Mimetic saw proof.</p>${ev}`
-    :`<p class="sum">Not done yet. Mimetic checks this off only when it sees proof, like a passing test or a PR, never just because the agent says so.</p>${ev}`;
+  const you=x.evidence.length&&x.evidence[x.evidence.length-1].note.startsWith("you: ");
+  const ev=x.evidence.filter(e=>!e.note.startsWith("you: ")).map(e=>`<div><b>${e.note.startsWith("claimed:")?"Agent said":"Proof"}</b><span>${esc(e.note.replace(/^claimed:\s*/,""))} <span style="color:#6b737c">· ${esc(fname(e.at.path))}, line ${e.at.line}</span></span></div>`).join("");
+  const why=you?(done?"You marked this done.":"You marked this not done. Mimetic leaves it open until you change it.")
+    :done?"Checked off because Mimetic saw proof."
+    :"Not done yet. Mimetic checks this off only when it sees proof, like a passing test or a PR, never just because the agent says so.";
+  const body=`<p class="sum">${why}</p>${ev}<button class="mark" data-todo="${x.id}" data-done="${done?0:1}">${done?"Mark not done":"Mark done"}</button>`;
   return `<li class="${x.status}"><details data-k="${esc(k)}"${openSet.has(k)?" open":""}><summary><i class="box">${done?"✓":""}</i><span>${esc(x.text)}</span><em>${label}</em></summary><div class="evi">${body}</div></details></li>`;
+}
+
+// the thread, the agent that started it, and the sub-agents it started, each with what's left
+function agentsHTML(t,tone){
+  const par=t.parent&&data.all.find(x=>x.id===t.parent);
+  const kids=(t.subagents||[]).map(id=>data.all.find(x=>x.id===id)).filter(Boolean);
+  const left=x=>x.todos.filter(y=>y.status!=="done").length;
+  const row=x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(toneOf(x))}<b>${esc(x.title)}</b><span>${left(x)?left(x)+" of "+x.todos.length+" left":x.todos.length?"all done":"no asks yet"} · ${esc(WORD[toneOf(x)])}</span></button>`;
+  return `<div class="agents">`+
+    (par?`<div class="h" style="font-size:11px;color:var(--winm)">Sub-agent of</div>${row(par)}<div class="h" style="font-size:11px;color:var(--winm)">Its to-dos are what that agent asked it to do.</div>`
+        :`<div class="ag">${orbHTML(tone)}<b>${t.origin==="agent"?"Handed off by another agent":"Main thread"}</b><span>${esc(WORD[tone])}</span></div>`)+
+    (kids.length?`<div class="h" style="font-size:11px;color:var(--winm);margin-top:4px">Sub-agents · ${kids.filter(k=>!left(k)&&k.todos.length).length} of ${kids.length} finished what they were asked</div>${kids.map(row).join("")}`:"")+
+    `</div>`;
+}
+
+// open first; done ones fold into a closed Done section
+function todosHTML(t){
+  const open=t.todos.filter(x=>x.status!=="done"),done=t.todos.filter(x=>x.status==="done");
+  return (open.length?`<ul class="todos">${open.map(x=>todoHTML(t,x)).join("")}</ul>`:`<div class="st2">Everything here is done.</div>`)+
+    (done.length?`<details class="donebox" id="donetodos"${doneTodosOpen?" open":""}><summary>Done · ${done.length}</summary><ul class="todos">${done.map(x=>todoHTML(t,x)).join("")}</ul></details>`:"");
 }
 
 function renderPanel(){
@@ -195,7 +227,7 @@ function renderPanel(){
   if(!data.threads.length){
     P.innerHTML=`<h5>No drops attached</h5><div class="st2">Mimetic watches only the chats you choose. Drag the drop from the tray in the bottom-right corner of your screen onto a chat in T3 Code, Claude Code or Codex, and its thread shows up here.</div>`;return;
   }
-  const t=data.threads.find(x=>x.id===sel);
+  const t=data.all.find(x=>x.id===sel);
   if(!t&&lineTone){
     const ids=data.threads.filter(x=>toneOf(x)===lineTone);
     P.innerHTML=`<div><h5>${SHORT[lineTone]}</h5><div class="meta"><span class="tw">${ids.length} ${ids.length===1?"thread":"threads"}</span> in this folder</div></div><div class="st2">Hover a drop to see its thread, or pick one here.</div><div class="agents">${ids.map(x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(lineTone)}<b>${esc(x.title)}</b><span>${esc(x.app)} · ${x.done} of ${x.todos.length} done</span></button>`).join("")}</div><div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
@@ -210,9 +242,9 @@ function renderPanel(){
   const seen=t.seen.map(s=>`<div class="ev ${s.verdict==="forgotten"?"dim":""}" title="${esc(s.text)}"><span>${esc(time(s.at))} ${esc(s.text)}</span><b class="v ${s.verdict}">${s.verdict}</b></div>`).join("");
   P.innerHTML=`<div><h5>${esc(t.title)}</h5><div class="meta">${esc(t.app)}${t.project?" · "+esc(t.project):""} · ${t.done} of ${t.todos.length} done · <span class="tw">${esc(WORD[tone])}</span></div></div>
     <div class="st2">${esc(t.why)} Last activity ${ago(t.last_event_at)}.</div>
-    <div class="agents"><div class="ag">${orbHTML(tone)}<b>${t.origin==="agent"?"Handed off by another agent":"Main thread"}</b><span>${esc(WORD[tone])}</span></div></div>
-    ${t.draft&&tone!=="emerald"?`<div class="say"><div class="h">Would say as you${tone==="cobalt"?" (the agent stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">Only drafted. Phase 1 never sends.</div></div>`:""}
-    ${t.todos.length?`<ul class="todos">${t.todos.map(x=>todoHTML(t,x)).join("")}</ul>`:`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
+    ${agentsHTML(t,tone)}
+    ${t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">Only drafted. Phase 1 never sends.</div></div>`:""}
+    ${t.todos.length?todosHTML(t):`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
     <details class="seen"${seenOpen?" open":""} id="seen"><summary>${data.mode.triage==="jev"?"What Jev saw":"What Mimetic saw"} <small>${t.seen.length} recent events, newest first</small></summary>${seen||'<div class="ev"><span>Nothing since Mimetic started.</span></div>'}</details>
     <div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
 }
@@ -220,10 +252,16 @@ function renderPanel(){
 document.addEventListener("toggle",e=>{
   const d=e.target;if(!(d instanceof HTMLDetailsElement))return;
   if(d.id==="seen"){seenOpen=d.open;return}
+  if(d.id==="donetodos"){doneTodosOpen=d.open;return}
   const k=d.dataset.k;if(!k)return;d.open?openSet.add(k):openSet.delete(k);
 },true);
 document.addEventListener("click",e=>{
   const b=e.target.closest("button");if(!b||!data)return;
+  if(b.dataset.todo){
+    b.disabled=true;
+    fetch("/api/todo",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:+b.dataset.todo,done:b.dataset.done==="1"})}).then(poll);
+    return;
+  }
   if(b.dataset.t||b.dataset.go){sel=b.dataset.t||b.dataset.go;lineTone=null;history.replaceState(null,"","#t="+encodeURIComponent(sel))}
   else if(b.dataset.line){const k=b.dataset.line;if(k==="emerald"&&!lineTone){doneOpen=!doneOpen;try{localStorage.setItem("mimetic.doneOpen",doneOpen?"1":"0")}catch(_){}}lineTone=lineTone===k?null:k;sel=null;history.replaceState(null,""," ")}
   else if(b.dataset.back){sel=null;lineTone=null;history.replaceState(null,""," ")}

@@ -8,7 +8,7 @@ use crate::transcript;
 use crate::triage::{Judge, Keep};
 use anyhow::Result;
 use serde_json::Value;
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{Read, Seek, SeekFrom};
 use std::time::{Duration, Instant};
 
@@ -28,6 +28,8 @@ pub struct Engine {
     pub counts: HashMap<String, u64>,
     /// T3 Code's own titles and sub-agent marks, by Claude session id (refreshed by the daemon).
     pub t3: HashMap<String, crate::t3::T3Thread>,
+    /// sub-agents already read again once (see `catch_up`)
+    reread: HashSet<String>,
 }
 
 pub const SEEN_CAP: usize = 300;
@@ -94,6 +96,7 @@ impl Engine {
             seen,
             counts: HashMap::new(),
             t3: HashMap::new(),
+            reread: HashSet::new(),
         }
     }
 
@@ -148,36 +151,18 @@ impl Engine {
         let (verdict, todo): (&'static str, Option<i64>) = match &ev.kind {
             EventKind::UserPrompt { text } => {
                 self.ledger.set_title(&tid, &title_of(text), "you")?;
-                let mut added = 0;
-                if let Some(pid) = self.ledger.add_prompt(&tid, text, &ev.at)? {
-                    let existing: Vec<String> = self
-                        .ledger
-                        .todos(&tid)?
-                        .into_iter()
-                        .map(|t| t.text)
-                        .collect();
-                    let room = crate::extract::THREAD_CAP.saturating_sub(existing.len());
-                    for t in self
-                        .extractor
-                        .todos(text, &existing)
-                        .await?
-                        .into_iter()
-                        .take(room)
-                    {
-                        self.ledger.add_todo(&tid, Some(pid), &t)?;
-                        added += 1;
-                    }
-                    self.ledger.set_state(&tid, "working")?;
-                }
+                let added = self.add_todos(&tid, text, &ev.at).await?;
                 self.stats.kept += 1;
                 (if added > 0 { "to-dos" } else { "kept" }, None)
             }
             EventKind::Relayed { text } => {
-                // another agent's brief: it names the thread but its lines are not your to-dos
+                // another agent's brief: it names the thread, and what it asks for becomes this
+                // thread's to-dos (a sub-agent's job), never yours
                 self.ledger
                     .set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
+                let added = self.add_todos(&tid, strip_relay_tag(text), &ev.at).await?;
                 self.stats.dropped += 1;
-                ("brief", None)
+                (if added > 0 { "to-dos" } else { "brief" }, None)
             }
             EventKind::ToolCall { name, input } => {
                 self.last_call.insert(
@@ -195,7 +180,13 @@ impl Engine {
                     }
                     _ => String::new(),
                 };
-                let todos = self.ledger.todos(&tid)?;
+                // what you marked by hand stays as you left it
+                let todos: Vec<_> = self
+                    .ledger
+                    .todos(&tid)?
+                    .into_iter()
+                    .filter(|t| !t.by_you())
+                    .collect();
                 let j = self.judge.judge(ev, &ctx, &todos).await;
                 let mut verdict = match j.keep {
                     Keep::Drop => {
@@ -323,6 +314,174 @@ impl Engine {
         }))
     }
 
+    /// The asks in a message become the thread's to-dos (once per message). Returns how many.
+    async fn add_todos(&mut self, tid: &str, text: &str, at: &Pointer) -> Result<usize> {
+        let mut added = 0;
+        if let Some(pid) = self.ledger.add_prompt(tid, text, at)? {
+            let existing: Vec<String> = self
+                .ledger
+                .todos(tid)?
+                .into_iter()
+                .map(|t| t.text)
+                .collect();
+            let room = crate::extract::THREAD_CAP.saturating_sub(existing.len());
+            for t in self
+                .extractor
+                .todos(text, &existing)
+                .await?
+                .into_iter()
+                .take(room)
+            {
+                self.ledger.add_todo(tid, Some(pid), &t)?;
+                added += 1;
+            }
+            self.ledger.set_state(tid, "working")?;
+        }
+        Ok(added)
+    }
+
+    /// Sub-agents a thread started: Claude Code's own ("<id>/agent-…") and T3 Code's.
+    pub fn children(&self, id: &str) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        let prefix = format!("{id}/");
+        if let Ok(ts) = self.ledger.threads() {
+            out.extend(
+                ts.into_iter()
+                    .map(|t| t.id)
+                    .filter(|t| t.starts_with(&prefix)),
+            );
+        }
+        if let Some(me) = self.t3.get(id) {
+            out.extend(
+                self.t3
+                    .iter()
+                    .filter(|(_, t)| {
+                        t.subagent && t.parent.as_deref() == Some(me.thread_id.as_str())
+                    })
+                    .map(|(sid, _)| sid.clone()),
+            );
+        }
+        out.sort();
+        out.dedup();
+        out
+    }
+
+    /// The thread that started this one, if it's a sub-agent.
+    pub fn parent_of(&self, id: &str) -> Option<String> {
+        if let Some((p, _)) = id.split_once('/') {
+            return Some(p.to_string());
+        }
+        let parent = self.t3.get(id).filter(|t| t.subagent)?.parent.clone()?;
+        self.t3
+            .iter()
+            .find(|(_, t)| t.thread_id == parent)
+            .map(|(sid, _)| sid.clone())
+    }
+
+    /// The chats you attached a drop to, plus every sub-agent they started.
+    pub fn watched_all(&self) -> std::collections::HashSet<String> {
+        let mut w = self.ledger.watched().unwrap_or_default();
+        let kids: Vec<String> = w.iter().flat_map(|id| self.children(id)).collect();
+        w.extend(kids);
+        w
+    }
+
+    /// Sub-agents of your chats whose brief was read before briefs became to-dos (or before the
+    /// chat was watched) get their transcript read again once, so what they were asked shows up.
+    pub async fn catch_up(&mut self) -> Result<usize> {
+        let mut n = 0;
+        for id in self.watched_all() {
+            if self.parent_of(&id).is_none() || !self.reread.insert(id.clone()) {
+                continue;
+            }
+            if !self.ledger.prompts(&id)?.is_empty() {
+                continue;
+            }
+            let Some(t) = self.ledger.threads()?.into_iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let (Some(path), Some(h)) = (t.transcript, Harness::parse(&t.harness)) else {
+                continue;
+            };
+            self.ledger.reread(&id, &path)?;
+            self.seen.remove(&id);
+            if self.ingest_file(h, &path).await.is_ok() {
+                n += 1;
+            }
+        }
+        Ok(n)
+    }
+
+    /// What the AI judge is asked about a sub-agent's brief, once: which of it is work to deliver.
+    /// None when the thread isn't a sub-agent, has no brief, or its brief was already read.
+    pub fn brief_prompt(&self, thread: &str) -> Result<Option<String>> {
+        if self.parent_of(thread).is_none()
+            || self
+                .ledger
+                .verdicts(thread)?
+                .iter()
+                .any(|v| v.kind == BRIEF_READ)
+        {
+            return Ok(None);
+        }
+        let briefs = self.ledger.prompts(thread)?;
+        if briefs.is_empty() {
+            return Ok(None);
+        }
+        let mut p = String::from(BRIEF_PROMPT);
+        p.push_str("\nCURRENT LIST\n");
+        for t in self.ledger.todos(thread)? {
+            p.push_str(&format!("- {}\n", t.text));
+        }
+        p.push_str("\nBRIEF\n");
+        let text = briefs
+            .iter()
+            .map(|b| strip_relay_tag(b))
+            .collect::<Vec<_>>()
+            .join("\n\n---\n\n");
+        p.push_str(&text.chars().take(16_000).collect::<String>());
+        Ok(Some(p))
+    }
+
+    /// The judge's list of deliverables becomes the sub-agent's to-dos. Items already on the list
+    /// keep their status and proof; what you set by hand stays. Returns how many changed.
+    pub fn apply_brief(&mut self, thread: &str, answer: &str, judge: &str) -> Result<usize> {
+        let Some(items) = crate::judge_cli::json_array(answer) else {
+            anyhow::bail!(
+                "the judge didn't answer in JSON: {}",
+                crate::model::clip(answer.trim(), 200)
+            );
+        };
+        let wanted: Vec<String> = items
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|t| t.trim().trim_end_matches('.').to_string())
+            .filter(|t| t.chars().count() >= 4)
+            .take(crate::extract::THREAD_CAP)
+            .collect();
+        let todos = self.ledger.todos(thread)?;
+        let mut changed = 0;
+        for t in &todos {
+            let keep = t.by_you() || wanted.iter().any(|w| w.eq_ignore_ascii_case(&t.text));
+            if !keep && t.status != "dropped" {
+                self.ledger.set_todo(t.id, "dropped", &[])?;
+                changed += 1;
+            }
+        }
+        for w in &wanted {
+            if !todos.iter().any(|t| t.text.eq_ignore_ascii_case(w)) {
+                self.ledger.add_todo(thread, None, w)?;
+                changed += 1;
+            }
+        }
+        self.ledger.verdict(
+            thread,
+            BRIEF_READ,
+            &format!("{judge} kept {} deliverables from the brief", wanted.len()),
+        )?;
+        Ok(changed)
+    }
+
     /// What the AI judge is asked about a thread: its to-dos and what happened lately.
     /// None when there is nothing to judge.
     pub fn review_prompt(&self, thread: &str) -> Result<Option<(String, Vec<i64>)>> {
@@ -338,17 +497,20 @@ impl Engine {
         let mut p = String::from(REVIEW_PROMPT);
         p.push_str("\nTO-DOS\n");
         for (i, t) in todos.iter().enumerate() {
-            let ev = t
-                .evidence
-                .last()
-                .map(|e| {
-                    format!(
-                        " (guessed from L{}: {})",
-                        e.at.line,
-                        crate::model::clip(&e.note, 100)
-                    )
-                })
-                .unwrap_or_default();
+            let ev = if t.by_you() {
+                " (the person set this by hand; keep it)".to_string()
+            } else {
+                t.evidence
+                    .last()
+                    .map(|e| {
+                        format!(
+                            " (guessed from L{}: {})",
+                            e.at.line,
+                            crate::model::clip(&e.note, 100)
+                        )
+                    })
+                    .unwrap_or_default()
+            };
             p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
         }
         p.push_str("\nWHAT HAPPENED (oldest first; earlier lines are not shown)\n");
@@ -399,7 +561,7 @@ impl Engine {
             let Some(&id) = ids.get(n as usize - 1) else {
                 continue;
             };
-            let Some(t) = todos.iter().find(|t| t.id == id) else {
+            let Some(t) = todos.iter().find(|t| t.id == id && !t.by_you()) else {
                 continue;
             };
             let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
@@ -414,7 +576,9 @@ impl Engine {
                     "done"
                 }
                 "done" | "claimed" if cited.is_some() => "claimed",
-                "done" | "claimed" => t.status.as_str(),
+                // proof from before the lines shown: keep what was proven, not what was only claimed
+                "done" if t.status == "done" => "done",
+                "done" | "claimed" => "open",
                 "open" => "open",
                 _ => continue,
             };
@@ -543,7 +707,7 @@ pub fn title_of(text: &str) -> String {
 }
 
 /// "[T3 Code: the agent in T3 thread X sent this message, not the user.] Do the art" → "Do the art"
-fn strip_relay_tag(text: &str) -> &str {
+pub fn strip_relay_tag(text: &str) -> &str {
     let t = text.trim_start();
     if t.starts_with('[')
         && let Some(i) = t.find(']')
@@ -607,6 +771,18 @@ fn intern(s: &str) -> &'static str {
     NAMES.iter().find(|n| **n == s).copied().unwrap_or("other")
 }
 
+/// Bumped when the question changes, so every brief is read again once.
+const BRIEF_READ: &str = "brief_read_2";
+
+const BRIEF_PROMPT: &str = "Below is a brief one AI agent wrote for a sub-agent, and the to-do list guessed from it by matching words. \
+List only the work the sub-agent must deliver: things that will exist or be true when it is finished (a file written, a feature added, art drawn, a test passing, a result reported). \
+Leave out reporting back (\"report the paths\", \"reply with\", \"confirm it compiles\"): that is how every sub-agent ends, not work. \
+When one item covers others (\"draw the eight cloth forms\" covers \"Ribbon\"), keep only the one that covers them. \
+Leave out rules and constraints on how to work (which folder, simulator or tools to use, what not to touch, style or tone), reading lists, file names on their own, background and examples. \
+When an item on the current list is a deliverable, copy its text exactly. Otherwise write each deliverable in under 14 words, starting with a verb. At most 12 items.
+Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a materials array to each build\"]
+";
+
 const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
 Below are the person's to-dos from one chat, then what happened lately (L<line> = line in the transcript). \
 Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
@@ -614,6 +790,6 @@ Current statuses were guessed by matching words and are often wrong. Decide each
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
 - open: not done, not mentioned, or the agent said it did not happen.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
-Cite a line only if it is about that to-do, not just similar words. If a to-do was marked done from a line no longer shown and nothing contradicts it, keep it done with no line.
+Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
 Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]
 ";

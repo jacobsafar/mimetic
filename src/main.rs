@@ -146,6 +146,7 @@ async fn daemon(watch: bool) -> Result<()> {
             get(|| async { Json(mimetic::judge_cli::status().await) }),
         )
         .route("/api/review", post(api_review))
+        .route("/api/todo", post(api_todo))
         .route("/hook/{harness}", post(on_hook))
         .route("/threads", get(threads))
         .route("/health", get(|| async { "ok" }))
@@ -278,6 +279,32 @@ async fn backfill(shared: Shared) {
 /// Refresh T3 Code's thread titles every 30 s. The read happens off the lock; T3's database is
 /// large and busy, so it's opened read-only and only the small title query runs.
 #[derive(serde::Deserialize)]
+struct TodoReq {
+    id: i64,
+    done: bool,
+}
+
+/// You mark a to-do done (or not done). Mimetic's only write is to its own ledger.
+async fn api_todo(State(s): State<Shared>, Json(r): Json<TodoReq>) -> Json<Value> {
+    let e = s.lock().await;
+    match e.ledger.mark_by_you(r.id, r.done) {
+        Ok(thread) => {
+            let _ = e.ledger.verdict(
+                &thread,
+                "you_marked",
+                &format!(
+                    "to-do {} {}",
+                    r.id,
+                    if r.done { "done" } else { "not done" }
+                ),
+            );
+            Json(json!({"ok": true}))
+        }
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
 struct ReviewReq {
     id: String,
 }
@@ -296,12 +323,29 @@ async fn api_review(State(s): State<Shared>, Json(r): Json<ReviewReq>) -> Json<V
 }
 
 async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result<usize> {
+    let mut changed = 0;
+    // a sub-agent's brief is read by the judge once: only what it must deliver stays a to-do
+    let brief = s.lock().await.brief_prompt(id)?;
+    if let Some(prompt) = brief {
+        let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+        let _ = std::fs::write(
+            mimetic::judge_cli::workdir().join(format!("last-brief-{}.txt", short(id))),
+            format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
+        );
+        changed += s.lock().await.apply_brief(id, &answer, p.name())?;
+    }
     // build the question under the lock, ask without it (it takes a while), apply under it
     let Some((prompt, ids)) = s.lock().await.review_prompt(id)? else {
-        return Ok(0);
+        return Ok(changed);
     };
     let answer = mimetic::judge_cli::ask(p, &prompt).await?;
-    s.lock().await.apply_review(id, &ids, &answer, p.name())
+    // the last question and answer per chat, to see why the judge decided what it did
+    let dir = mimetic::judge_cli::workdir();
+    let _ = std::fs::write(
+        dir.join(format!("last-review-{}.txt", short(id))),
+        format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
+    );
+    Ok(changed + s.lock().await.apply_review(id, &ids, &answer, p.name())?)
 }
 
 /// Watched chats get judged when something new happened in them, at most every 2 minutes each.
@@ -311,7 +355,8 @@ async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
         let due: Vec<(String, u64)> = {
             let e = s.lock().await;
-            let watched = e.ledger.watched().unwrap_or_default();
+            // your chats and their sub-agents
+            let watched = e.watched_all();
             watched
                 .into_iter()
                 .filter_map(|id| {
@@ -346,9 +391,17 @@ async fn t3_titles(shared: Shared) {
         let map = tokio::task::spawn_blocking(mimetic::t3::load)
             .await
             .unwrap_or_default();
+        let mut e = shared.lock().await;
         if !map.is_empty() {
-            shared.lock().await.t3 = map;
+            e.t3 = map;
         }
+        // sub-agents of your chats whose brief was read before it counted
+        if let Ok(n) = e.catch_up().await
+            && n > 0
+        {
+            eprintln!("mimetic: read {n} sub-agents again for their briefs");
+        }
+        drop(e);
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
 }
