@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Idea or feature request
+    url: https://github.com/jacobsafar/mimetic/discussions/categories/ideas
+    about: Suggest an improvement in Discussions first.
+  - name: Question
+    url: https://github.com/jacobsafar/mimetic/discussions/categories/q-a
+    about: Ask how something works.
+  - name: Security issue
+    url: https://github.com/jacobsafar/mimetic/security/advisories/new
+    about: Report vulnerabilities privately, not as an issue.

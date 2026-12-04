@@ -1,1 +1,110 @@
-# mimos
+# Mimetic
+
+An overwatcher for your AI coding threads. Mimetic reads your Claude Code, Codex and T3 Code
+threads on your Mac, turns **your own words** into a to-do list, and checks each item off only
+when it sees proof: a passing build or test run, an install, a merged PR. When an agent stops
+with work still open, Mimetic drafts what you'd say to push it on.
+
+It is **read-only**: it never types into a chat and never adds anything to an agent's context.
+
+> Mimetic is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or
+> T3 Tools. "Claude Code", "Codex" and "T3 Code" are named only to say which apps it reads.
+
+## Install
+
+Download `Mimetic-<version>.dmg` from [Releases](https://github.com/jacobsafar/mimetic/releases),
+open it and drag Mimetic into Applications. It's a menu-bar app with the watcher inside it, so
+there's nothing to run in Terminal. Apple silicon, macOS 13 or later.
+
+Until releases are signed with a Developer ID, macOS blocks the first open: go to System
+Settings > Privacy & Security and click Open Anyway.
+
+## Use it
+
+1. **Drop it on a chat.** Switch drops on from the menu bar. A tray in the bottom-right corner holds
+   a liquid-metal drop: drag it onto a chat (a T3 Code thread in the sidebar, Claude Code in a
+   terminal, Codex). Mimetic works out which thread it is, or asks with a short list when it
+   can't tell. The drop shrinks, sticks to that chat row as you scroll, and takes the thread's
+   color. Hover for its name, click for its to-dos, right-click to change or detach it, and press
+   ⌥⌘M to see every drop's name.
+2. **Allow Accessibility** (System Settings > Privacy & Security > Accessibility) so drops can read
+   the chat they land on. Then quit and reopen Mimetic once.
+3. **Turn on the AI judge** in Settings. Like T3 Code, Mimetic uses the Claude Code or Codex you're
+   already signed in to (`claude auth login`, `codex login`); it never asks for a password, key or
+   token. Without it, Mimetic matches words, which is often wrong.
+4. **Open the dashboard** (⌘D in the menu) to see each watched chat: its to-dos, the proof behind
+   each checked item, what Mimetic would say as you, and what it saw.
+
+Only chats with a drop on them show up. Settings can also connect Mimetic's hook to Claude Code
+and Codex so it hears the moment an agent stops.
+
+## How it works
+
+- **To-dos come from your words only.** A sentence counts when it asks for work ("add billing",
+  "build to my phone"). Pasted output, descriptions, questions and vague pushes ("keep going")
+  don't. Briefs that another agent or a coordinator wrote into a thread are never your to-dos.
+- **Done means proof.** A to-do is done when a check the agent ran passed (a build, test run,
+  install or PR). An agent saying "done" only makes it *claimed*. With the judge on, Claude or
+  Codex reviews each watched chat after it changes and can also mark an item as not a to-do.
+- **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
+  attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
+  a copy. The ledger is a SQLite file at `~/Library/Application Support/mimetic/ledger.db`.
+- **It only reads.** Transcripts under `~/.claude/projects` and `~/.codex/sessions`, and T3 Code's
+  local database (opened read-only) for thread titles.
+
+Nothing leaves your Mac unless you turn on the judge, which sends the watched chat's to-dos and
+recent events to the provider you picked, through that provider's own CLI.
+
+## Build from source
+
+You need Rust (stable) and, for the Mac app, Xcode's command line tools.
+
+```sh
+cargo test
+cargo build --release
+./target/release/mimetic ingest tests/fixtures/claude.jsonl --dry --stop   # try it on a sample
+mac/package.sh                                                              # → mac/build/Mimetic.app and the .dmg
+```
+
+`mac/package.sh` signs with your local "Apple Development" certificate when there is one (so the
+Accessibility permission survives rebuilds), ad-hoc otherwise, and with a Developer ID and
+notarization when `DEVELOPER_ID` and `NOTARY_PROFILE` are set.
+
+The watcher also runs on its own:
+
+```sh
+mimetic daemon           # 127.0.0.1:7457, tails ~/.claude/projects and ~/.codex/sessions
+mimetic status           # every thread, its to-dos and the proof for each
+mimetic hooks [--apply]  # show (or write) the Stop hook for Claude Code and Codex
+mimetic app              # the dashboard in a browser window
+mimetic reset --yes      # clear the ledger
+```
+
+| Setting | What it does |
+|---|---|
+| `MIMETIC_JUDGE=claude\|codex` | The AI judge, through that CLI's own sign-in (the app sets this) |
+| `MIMETIC_JUDGE_MODEL` | Model for the judge (default `sonnet` for Claude) |
+| `ANTHROPIC_API_KEY` | Optional: Claude extracts to-dos instead of the rules |
+| `TYPESAFE_API_KEY` | Optional: Jev triages every event |
+| `MIMETIC_BACKFILL_HOURS` | How far back to read on start (48) |
+| `MIMETIC_DB`, `MIMETIC_PORT`, `MIMETIC_T3_DB` | Where things are |
+
+## Layout
+
+- `src/transcript/` reads Claude Code JSONL and Codex rollouts into one event type
+- `src/extract.rs` turns your prompts into to-dos
+- `src/triage.rs` decides what each event is about and whether it's proof
+- `src/judge_cli.rs` asks Claude Code or Codex, through their own sign-in
+- `src/ledger.rs` is the SQLite ledger; `src/engine.rs` ties it together
+- `src/t3.rs` reads T3 Code's thread titles; `src/view.rs` shapes the app's data
+- `ui/` is the dashboard and the drop; `mac/` is the menu-bar app and packaging
+
+## Contributing
+
+Bug reports, fixes and test cases are welcome; ideas start in
+[Discussions](https://github.com/jacobsafar/mimetic/discussions). See [CONTRIBUTING.md](CONTRIBUTING.md)
+and, for coding agents, [AGENTS.md](AGENTS.md). Security issues: [SECURITY.md](SECURITY.md).
+
+## License
+
+[MIT](LICENSE)

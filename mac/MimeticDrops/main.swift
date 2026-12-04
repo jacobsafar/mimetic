@@ -1,0 +1,1325 @@
+// Mimetic for macOS: a menu-bar app that runs the watcher and puts liquid-metal drops on your chat windows (T3 Code, Claude Code, Codex,
+// a terminal). Switch drops on from the menu bar, drag one out of the tray and drop it on a chat.
+// Mimetic reads the chat's text to work out which thread it is (or asks you), then the drop stays
+// pinned to that window, colored by the thread's state. Hover for its name, click for its to-dos,
+// ⌥⌘M shows every drop's name at once. Read-only: nothing is ever typed into a chat.
+
+import AppKit
+import ApplicationServices
+import Carbon.HIToolbox
+import Security
+import ServiceManagement
+import SwiftUI
+import WebKit
+
+// MARK: - Daemon
+
+let port = ProcessInfo.processInfo.environment["MIMETIC_PORT"] ?? "7457"
+let base = "http://127.0.0.1:\(port)"
+
+struct Todo: Decodable { let id: Int64; let text: String; let status: String }
+struct ThreadInfo: Decodable {
+    let id: String; let title: String; let app: String; let state: String; let why: String
+    let todos: [Todo]; let done: Int; let draft: String?
+}
+struct StateResp: Decodable { let threads: [ThreadInfo] }
+struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
+struct MatchResp: Decodable { let candidates: [Candidate] }
+struct ProviderStatus: Decodable { let installed: Bool; let signed_in: Bool; let login: String; let path: String? }
+
+enum Daemon {
+    static let session: URLSession = {
+        let c = URLSessionConfiguration.ephemeral
+        c.timeoutIntervalForRequest = 3
+        c.connectionProxyDictionary = [:]
+        return URLSession(configuration: c)
+    }()
+
+    static func state() async -> [String: ThreadInfo]? {
+        guard let u = URL(string: "\(base)/api/state?days=30&all=true"),
+              let (d, _) = try? await session.data(from: u),
+              let r = try? JSONDecoder().decode(StateResp.self, from: d) else { return nil }
+        return Dictionary(r.threads.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
+    }
+
+    /// Tell the watcher which threads have a drop on them; only those show on the dashboard.
+    static func setWatched(_ ids: [String]) async {
+        guard let u = URL(string: "\(base)/api/watched") else { return }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
+        _ = try? await session.data(for: req)
+    }
+
+    static func providers() async -> [String: ProviderStatus] {
+        guard let u = URL(string: "\(base)/api/providers") else { return [:] }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 20
+        guard let (d, _) = try? await session.data(for: req),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+        var out: [String: ProviderStatus] = [:]
+        for k in ["claude", "codex"] {
+            if let v = o[k], let data = try? JSONSerialization.data(withJSONObject: v),
+               let st = try? JSONDecoder().decode(ProviderStatus.self, from: data) { out[k] = st }
+        }
+        return out
+    }
+
+    static func match(title: String, app: String, texts: [String]) async -> [Candidate]? {
+        guard let u = URL(string: "\(base)/api/match") else { return nil }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONSerialization.data(withJSONObject: ["window_title": title, "app": app, "texts": texts])
+        guard let (d, _) = try? await session.data(for: req),
+              let r = try? JSONDecoder().decode(MatchResp.self, from: d) else { return nil }
+        return r.candidates
+    }
+}
+
+// MARK: - The watcher inside the app
+
+/// Mimetic.app carries the Rust daemon at Contents/MacOS/mimetic and runs it while the app runs.
+/// If a daemon is already listening (say one started from Terminal), the app uses that instead.
+enum Backend {
+    static var proc: Process?
+    static var binary: URL? { Bundle.main.url(forAuxiliaryExecutable: "mimetic") }
+    static var log: URL {
+        let dir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("mimetic.log")
+    }
+    static var owned: Bool { proc?.isRunning == true }
+
+    static func healthy() async -> Bool {
+        guard let u = URL(string: "\(base)/health"), let (d, r) = try? await Daemon.session.data(from: u) else { return false }
+        return (r as? HTTPURLResponse)?.statusCode == 200 && String(decoding: d, as: UTF8.self) == "ok"
+    }
+
+    /// Start the bundled daemon unless one is already up. Keys come from the Keychain.
+    static func ensure() async {
+        if await healthy() { return }
+        start()
+    }
+
+    static func start() {
+        guard !owned, let bin = binary else { return }
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = ["daemon"]
+        var env = ProcessInfo.processInfo.environment
+        for k in Keys.names { if let v = Keys.get(k), !v.isEmpty { env[k] = v } }
+        // the AI judge runs through your own Claude Code or Codex sign-in
+        if let j = UserDefaults.standard.string(forKey: "judge"), j != "off" { env["MIMETIC_JUDGE"] = j }
+        p.environment = env
+        if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
+        if let h = try? FileHandle(forWritingTo: log) {
+            h.seekToEndOfFile()
+            p.standardOutput = h
+            p.standardError = h
+        }
+        try? p.run()
+        proc = p
+    }
+
+    static func stop() {
+        proc?.terminate()
+        proc?.waitUntilExit()
+        proc = nil
+    }
+
+    static func restart() {
+        stop()
+        start()
+    }
+
+    /// Runs `mimetic <args>` and returns what it printed.
+    static func run(_ args: [String]) -> String {
+        guard let bin = binary else { return "The watcher isn't inside this app. Rebuild it with mac/package.sh." }
+        let p = Process()
+        p.executableURL = bin
+        p.arguments = args
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = pipe
+        do { try p.run() } catch { return error.localizedDescription }
+        p.waitUntilExit()
+        return String(decoding: pipe.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+    }
+}
+
+/// API keys live in the login Keychain, never in a file.
+enum Keys {
+    static let names = ["ANTHROPIC_API_KEY", "TYPESAFE_API_KEY"]
+    static let service = "Mimetic"
+
+    static func get(_ name: String) -> String? {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service,
+                                kSecAttrAccount as String: name, kSecReturnData as String: true, kSecMatchLimit as String: kSecMatchLimitOne]
+        var out: CFTypeRef?
+        guard SecItemCopyMatching(q as CFDictionary, &out) == errSecSuccess, let d = out as? Data else { return nil }
+        return String(data: d, encoding: .utf8)
+    }
+
+    static func set(_ name: String, _ value: String) {
+        let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: name]
+        SecItemDelete(q as CFDictionary)
+        let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !v.isEmpty else { return }
+        var add = q
+        add[kSecValueData as String] = Data(v.utf8)
+        SecItemAdd(add as CFDictionary, nil)
+    }
+}
+
+// MARK: - Look
+
+enum Tone: String {
+    case gold, crimson, cobalt, silver, gunmetal, emerald, dull
+
+    static func of(_ state: String?) -> Tone {
+        switch state {
+        case "needs_you": return .gold
+        case "failing": return .crimson
+        case "speaking": return .cobalt
+        case "working": return .silver
+        case "paused": return .gunmetal
+        case "done": return .emerald
+        default: return .dull
+        }
+    }
+
+    var label: String {
+        switch self {
+        case .gold: return "Needs you"
+        case .crimson: return "Failing"
+        case .cobalt: return "Would speak up"
+        case .silver: return "Working"
+        case .gunmetal: return "Paused"
+        case .emerald: return "Done"
+        case .dull: return "Not matched yet"
+        }
+    }
+
+    /// highlight, light, mid, dark, rim — the same stops as the design page's drops
+    var stops: [NSColor] {
+        func c(_ hex: UInt32) -> NSColor {
+            NSColor(srgbRed: CGFloat((hex >> 16) & 0xff) / 255, green: CGFloat((hex >> 8) & 0xff) / 255, blue: CGFloat(hex & 0xff) / 255, alpha: 1)
+        }
+        switch self {
+        case .silver: return [c(0xffffff), c(0xffffff), c(0xc9ced4), c(0x6b737c), c(0x2a2e33)]
+        case .cobalt: return [c(0xffffff), c(0xeef3ff), c(0x8fa8f0), c(0x30489a), c(0x101a3c)]
+        case .gold: return [c(0xffffff), c(0xfff6d0), c(0xf0c94f), c(0xa07a10), c(0x3e2e04)]
+        case .emerald: return [c(0xffffff), c(0xe6fff0), c(0x77e0a6), c(0x1f7a52), c(0x082a1c)]
+        case .crimson: return [c(0xffffff), c(0xffe6e9), c(0xee8a95), c(0x8a2834), c(0x2e080e)]
+        case .gunmetal: return [c(0xdfe3e8), c(0xb5bbc2), c(0x5f666f), c(0x24282d), c(0x0f1114)]
+        case .dull: return [c(0xc4c9cf), c(0x9aa1a9), c(0x5b626b), c(0x3a4047), c(0x2a2e33)]
+        }
+    }
+
+    var lively: Bool { self == .silver || self == .cobalt || self == .gold || self == .crimson }
+}
+
+extension NSRect { var center: NSPoint { NSPoint(x: midX, y: midY) } }
+
+/// Cocoa screen coordinates (origin bottom-left) <-> CoreGraphics/AX (origin top-left).
+var primaryHeight: CGFloat { NSScreen.screens.first?.frame.height ?? 0 }
+func toCG(_ p: NSPoint) -> CGPoint { CGPoint(x: p.x, y: primaryHeight - p.y) }
+func toCocoa(_ p: CGPoint) -> NSPoint { NSPoint(x: p.x, y: primaryHeight - p.y) }
+
+// MARK: - Drop view
+
+final class DropView: NSView {
+    var tone: Tone = .silver { didSet { needsDisplay = true; if tone != oldValue { onTone?(tone) } } }
+    var onTone: ((Tone) -> Void)?
+    var phase: CGFloat = 0 { didSet { if thinking { needsDisplay = true } } }
+    /// true once the metal shader (same as the dashboard's) is showing underneath; then this view
+    /// only handles the mouse and draws nothing but the matching ring.
+    var metalReady = false { didSet { needsDisplay = true } }
+    var thinking = false
+    var onClick: (() -> Void)?
+    var onDragEnd: (() -> Void)?
+    var onRightClick: ((NSEvent) -> Void)?
+    var onHover: ((Bool) -> Void)?
+    private(set) var dragging = false
+    private var start: NSPoint?
+    private var origin: NSPoint?
+
+    override var isFlipped: Bool { false }
+    override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+
+    override func updateTrackingAreas() {
+        trackingAreas.forEach(removeTrackingArea)
+        addTrackingArea(NSTrackingArea(rect: bounds, options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self, userInfo: nil))
+    }
+    override func mouseEntered(with event: NSEvent) { onHover?(true) }
+    override func mouseExited(with event: NSEvent) { onHover?(false) }
+
+    override func mouseDown(with event: NSEvent) {
+        start = NSEvent.mouseLocation
+        origin = window?.frame.origin
+        dragging = false
+    }
+    override func mouseDragged(with event: NSEvent) {
+        guard let s = start, let o = origin, let w = window else { return }
+        let p = NSEvent.mouseLocation
+        if abs(p.x - s.x) + abs(p.y - s.y) > 3 { dragging = true }
+        if dragging {
+            onHover?(false)
+            w.setFrameOrigin(NSPoint(x: o.x + p.x - s.x, y: o.y + p.y - s.y))
+        }
+    }
+    override func mouseUp(with event: NSEvent) {
+        let wasDragging = dragging
+        dragging = false
+        start = nil
+        if wasDragging { onDragEnd?() } else { onClick?() }
+    }
+    override func rightMouseDown(with event: NSEvent) { onRightClick?(event) }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard let ctx = NSGraphicsContext.current?.cgContext else { return }
+        let inset: CGFloat = bounds.width < 24 ? 2.5 : 4
+        let r = bounds.insetBy(dx: inset, dy: inset)
+        if metalReady {
+            if thinking {
+                ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35 + 0.25 * sin(phase * 2)).cgColor)
+                ctx.setLineWidth(1)
+                ctx.strokeEllipse(in: r.insetBy(dx: -2, dy: -2))
+            }
+            return
+        }
+        let stops = tone.stops
+        // soft contact shadow
+        ctx.saveGState()
+        ctx.setShadow(offset: CGSize(width: 0, height: -1.5), blur: 3.5, color: NSColor.black.withAlphaComponent(0.6).cgColor)
+        ctx.setFillColor(stops[3].cgColor)
+        ctx.fillEllipse(in: r)
+        ctx.restoreGState()
+        // body: a radial gradient whose highlight drifts a little, so it reads as liquid
+        ctx.saveGState()
+        ctx.addEllipse(in: r)
+        ctx.clip()
+        let space = CGColorSpace(name: CGColorSpace.sRGB)!
+        if let g = CGGradient(colorsSpace: space, colors: stops.map(\.cgColor) as CFArray, locations: [0, 0.08, 0.24, 0.64, 1]) {
+            let hx = r.minX + r.width * 0.34
+            let hy = r.minY + r.height * 0.72
+            ctx.drawRadialGradient(g, startCenter: CGPoint(x: hx, y: hy), startRadius: 0,
+                                   endCenter: CGPoint(x: r.midX, y: r.midY), endRadius: r.width * 0.62,
+                                   options: [.drawsAfterEndLocation])
+        }
+        // bottom rim light
+        if let rim = CGGradient(colorsSpace: space, colors: [NSColor.white.withAlphaComponent(0).cgColor, NSColor.white.withAlphaComponent(0.22).cgColor] as CFArray, locations: [0.6, 1]) {
+            ctx.drawRadialGradient(rim, startCenter: CGPoint(x: r.midX, y: r.midY + r.height * 0.1), startRadius: 0,
+                                   endCenter: CGPoint(x: r.midX, y: r.midY + r.height * 0.1), endRadius: r.width * 0.56, options: [])
+        }
+        ctx.restoreGState()
+        if thinking {
+            ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35 + 0.25 * sin(phase * 2)).cgColor)
+            ctx.setLineWidth(1)
+            ctx.strokeEllipse(in: r.insetBy(dx: -2, dy: -2))
+        }
+    }
+}
+
+final class FloatPanel: NSPanel {
+    init(size: NSSize) {
+        super.init(contentRect: NSRect(origin: .zero, size: size), styleMask: [.borderless, .nonactivatingPanel], backing: .buffered, defer: false)
+        isOpaque = false
+        backgroundColor = .clear
+        hasShadow = false
+        level = .statusBar
+        hidesOnDeactivate = false
+        isReleasedWhenClosed = false
+        collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .stationary, .ignoresCycle]
+    }
+    override var canBecomeKey: Bool { false }
+    override var canBecomeMain: Bool { false }
+}
+
+/// A small dark label beside a drop: its thread's name and state.
+final class Label {
+    let panel = FloatPanel(size: NSSize(width: 10, height: 10))
+    private let text = NSTextField(labelWithString: "")
+    private let sub = NSTextField(labelWithString: "")
+
+    init() {
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.state = .active
+        bg.blendingMode = .behindWindow
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 7
+        bg.layer?.masksToBounds = true
+        text.font = .systemFont(ofSize: 12, weight: .medium)
+        text.textColor = .white
+        text.lineBreakMode = .byTruncatingTail
+        sub.font = .systemFont(ofSize: 10.5)
+        sub.textColor = NSColor.white.withAlphaComponent(0.6)
+        let stack = NSStackView(views: [text, sub])
+        stack.orientation = .vertical
+        stack.alignment = .leading
+        stack.spacing = 1
+        stack.edgeInsets = NSEdgeInsets(top: 5, left: 9, bottom: 6, right: 9)
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        bg.addSubview(stack)
+        NSLayoutConstraint.activate([
+            stack.leadingAnchor.constraint(equalTo: bg.leadingAnchor), stack.trailingAnchor.constraint(equalTo: bg.trailingAnchor),
+            stack.topAnchor.constraint(equalTo: bg.topAnchor), stack.bottomAnchor.constraint(equalTo: bg.bottomAnchor),
+        ])
+        panel.contentView = bg
+        panel.ignoresMouseEvents = true
+        panel.level = .popUpMenu
+    }
+
+    func show(_ title: String, _ detail: String, beside drop: NSRect) {
+        text.stringValue = title
+        sub.stringValue = detail
+        let w = min(320, max(text.intrinsicContentSize.width, sub.intrinsicContentSize.width) + 20)
+        let h: CGFloat = detail.isEmpty ? 26 : 40
+        var x = drop.maxX + 4
+        if let screen = NSScreen.screens.first(where: { $0.frame.contains(drop.center) }), x + w > screen.frame.maxX {
+            x = drop.minX - 4 - w
+        }
+        panel.setFrame(NSRect(x: x, y: drop.midY - h / 2, width: w, height: h), display: true)
+        panel.orderFrontRegardless()
+    }
+
+    func hide() { panel.orderOut(nil) }
+}
+
+// MARK: - Windows and accessibility
+
+struct Win { let number: Int; let pid: pid_t; let owner: String; let bounds: CGRect; let layer: Int }
+
+/// On-screen windows of other apps, front to back.
+func onscreenWindows() -> [Win] {
+    guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return [] }
+    let me = ProcessInfo.processInfo.processIdentifier
+    return list.compactMap { d in
+        guard let n = d[kCGWindowNumber as String] as? Int,
+              let pid = d[kCGWindowOwnerPID as String] as? Int32, pid != me,
+              let layer = d[kCGWindowLayer as String] as? Int,
+              let bd = d[kCGWindowBounds as String] as? NSDictionary,
+              let b = CGRect(dictionaryRepresentation: bd as CFDictionary) else { return nil }
+        if (d[kCGWindowAlpha as String] as? Double ?? 1) < 0.05 || b.width < 80 || b.height < 60 { return nil }
+        return Win(number: n, pid: pid, owner: d[kCGWindowOwnerName as String] as? String ?? "App", bounds: b, layer: layer)
+    }
+}
+
+func topWindow(at p: CGPoint, in wins: [Win]) -> Win? { wins.first { $0.layer == 0 && $0.bounds.contains(p) } }
+
+func ax(_ el: AXUIElement, _ attr: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    return AXUIElementCopyAttributeValue(el, attr as CFString, &v) == .success ? v : nil
+}
+func axText(_ el: AXUIElement, _ attr: String) -> String? { ax(el, attr) as? String }
+
+/// What a chat window shows: its title and the visible text around the point. Electron apps
+/// (T3 Code) only build their accessibility tree once asked, so we ask and wait a moment.
+func chatText(pid: pid_t, at p: CGPoint) -> (String, [String]) {
+    guard AXIsProcessTrusted() else { return ("", []) }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    Thread.sleep(forTimeInterval: 0.35)
+    var texts: [String] = []
+    var window: AXUIElement?
+    var hit: AXUIElement?
+    if AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success, var cur = hit {
+        for _ in 0..<60 {
+            for a in [kAXTitleAttribute, kAXValueAttribute, kAXDescriptionAttribute] {
+                if let s = axText(cur, a), s.count > 2 { texts.append(String(s.prefix(600))) }
+            }
+            if axText(cur, kAXRoleAttribute) == kAXWindowRole { window = cur; break }
+            guard let parent = ax(cur, kAXParentAttribute) else { break }
+            cur = parent as! AXUIElement
+        }
+    }
+    if window == nil, let w = ax(app, kAXFocusedWindowAttribute) { window = (w as! AXUIElement) }
+    let title = window.flatMap { axText($0, kAXTitleAttribute) } ?? ""
+    if let w = window {
+        var queue = [w]
+        var visited = 0
+        var total = 0
+        while !queue.isEmpty && visited < 2500 && total < 30000 {
+            let n = queue.removeFirst()
+            visited += 1
+            let role = axText(n, kAXRoleAttribute) ?? ""
+            if ["AXStaticText", "AXTextArea", "AXTextField", "AXHeading", "AXLink", "AXButton"].contains(role),
+               let s = axText(n, kAXValueAttribute) ?? axText(n, kAXTitleAttribute) ?? axText(n, kAXDescriptionAttribute), s.count > 2 {
+                texts.append(String(s.prefix(600)))
+                total += min(s.count, 600)
+            }
+            if let kids = ax(n, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+        }
+    }
+    return (title, texts)
+}
+
+// MARK: - Drops
+
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    guard let pv = ax(el, kAXPositionAttribute), let sv = ax(el, kAXSizeAttribute),
+          CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    AXValueGetValue(pv as! AXValue, .cgPoint, &p)
+    AXValueGetValue(sv as! AXValue, .cgSize, &s)
+    return CGRect(origin: p, size: s)
+}
+
+let rowRoles: Set<String> = ["AXRow", "AXCell", "AXLink", "AXButton", "AXGroup", "AXListItem", "AXMenuItem", "AXRadioButton"]
+
+/// Shaped like a row in a chat list: a link, button or group about one line tall.
+func isRow(_ el: AXUIElement) -> Bool {
+    guard rowRoles.contains(axText(el, kAXRoleAttribute) ?? ""), let f = axFrame(el) else { return false }
+    return f.height >= 18 && f.height <= 90 && f.width >= 100
+}
+
+/// The first text inside an element, looked for breadth-first.
+func rowText(_ el: AXUIElement) -> String {
+    var queue = [el]
+    var n = 0
+    while !queue.isEmpty && n < 60 {
+        let e = queue.removeFirst()
+        n += 1
+        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { return String(s.prefix(200)) }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return ""
+}
+
+/// The chat row under a point, with its text.
+func rowAt(pid: pid_t, _ p: CGPoint) -> (AXUIElement, String)? {
+    let app = AXUIElementCreateApplication(pid)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success, var cur = hit else { return nil }
+    for _ in 0..<12 {
+        if axText(cur, kAXRoleAttribute) == kAXWindowRole { return nil }
+        if isRow(cur) {
+            let t = rowText(cur)
+            if !t.isEmpty { return (cur, t) }
+        }
+        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
+        cur = parent as! AXUIElement
+    }
+    return nil
+}
+
+/// The scrolling list a row lives in; when the row's middle leaves it, the row is out of sight.
+func clipOf(_ el: AXUIElement) -> AXUIElement? {
+    var cur = el
+    for _ in 0..<20 {
+        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
+        cur = parent as! AXUIElement
+        let role = axText(cur, kAXRoleAttribute) ?? ""
+        if role == kAXWindowRole { return nil }
+        if ["AXScrollArea", "AXList", "AXOutline", "AXTable"].contains(role) { return cur }
+    }
+    return nil
+}
+
+/// Find a row again by its text, after the app rebuilt its list (scrolling, switching chats).
+func findRow(pid: pid_t, text: String) -> AXUIElement? {
+    guard !text.isEmpty else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var queue = (ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    var n = 0
+    while !queue.isEmpty && n < 4000 {
+        let e = queue.removeFirst()
+        n += 1
+        if [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains(where: { axText(e, $0)?.trimmingCharacters(in: .whitespacesAndNewlines) == text }) {
+            var cur = e
+            for _ in 0..<12 {
+                if isRow(cur) && rowText(cur) == text { return cur }
+                guard let parent = ax(cur, kAXParentAttribute) else { break }
+                cur = parent as! AXUIElement
+            }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return nil
+}
+
+struct Attachment: Codable {
+    var threadId: String
+    var title: String
+    var owner: String
+    var pid: Int32
+    var window: Int
+    /// where the drop sits, from the window's top-left corner
+    var dx: CGFloat
+    var dy: CGFloat
+    /// the chat row the drop sits on (its visible text), so it follows the row when you scroll
+    var anchorText: String? = nil
+    /// where the drop sits, from the row's top-left corner
+    var ax: CGFloat? = nil
+    var ay: CGFloat? = nil
+}
+
+final class Drop {
+    static let size: CGFloat = 30
+    /// smaller once it sits on a chat
+    static let attachedSize: CGFloat = 20
+    var anchor: AXUIElement?
+    var clip: AXUIElement?
+    var lastFind = Date.distantPast
+    let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
+    let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
+    var attachment: Attachment?
+    var dispenser: Bool
+    var hovering = false
+
+    let metal: WKWebView
+
+    init(dispenser: Bool) {
+        self.dispenser = dispenser
+        let frame = NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size)
+        metal = WKWebView(frame: frame)
+        metal.setValue(false, forKey: "drawsBackground")
+        let box = NSView(frame: frame)
+        box.addSubview(metal)
+        box.addSubview(view)
+        for v in [box, metal, view] as [NSView] { v.autoresizingMask = [.width, .height] }
+        panel.contentView = box
+        metal.load(URLRequest(url: URL(string: "\(base)/drop.html#silver")!))
+        view.onTone = { [weak self] t in self?.showTone(t) }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.showTone(self?.view.tone ?? .silver) }
+    }
+
+    func setSize(_ s: CGFloat) {
+        guard panel.frame.width != s else { return }
+        let c = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        panel.setFrame(NSRect(x: c.x - s / 2, y: c.y - s / 2, width: s, height: s), display: true)
+        view.needsDisplay = true
+    }
+
+    /// The metal page draws the drop; if the watcher isn't up yet the plain drawing stays.
+    func showTone(_ t: Tone) {
+        let name = t == .dull ? "gunmetal" : t.rawValue
+        metal.evaluateJavaScript("location.hash='\(name)'; document.querySelector('.orb.gl') ? 1 : 0") { [weak self] r, _ in
+            let ok = (r as? Int) == 1
+            self?.view.metalReady = ok
+            if !ok { self?.metal.load(URLRequest(url: URL(string: "\(base)/drop.html#\(name)")!)) }
+        }
+    }
+}
+
+final class MenuAction: NSObject {
+    let run: () -> Void
+    init(_ run: @escaping () -> Void) { self.run = run }
+    @objc func fire() { run() }
+}
+
+final class AppDelegate: NSObject, NSApplicationDelegate {
+    static var shared: AppDelegate?
+    var status: NSStatusItem!
+    var tray = FloatPanel(size: NSSize(width: 176, height: 50))
+    var drops: [Drop] = []
+    var label = Label()
+    var peekLabels: [Label] = []
+    var threads: [String: ThreadInfo] = [:]
+    var daemonUp = false
+    var on = true
+    var peeking = false
+    var popover: NSPopover?
+    var timers: [Timer] = []
+
+    var savePath: URL {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("mimetic")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        return dir.appendingPathComponent("drops.json")
+    }
+
+    func applicationDidFinishLaunching(_ n: Notification) {
+        AppDelegate.shared = self
+        Task { @MainActor in
+            await Backend.ensure()
+            self.poll()
+            if !UserDefaults.standard.bool(forKey: "welcomed") {
+                UserDefaults.standard.set(true, forKey: "welcomed")
+                self.openDashboard(nil)
+                self.openSettings()
+            }
+        }
+        let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+        _ = AXIsProcessTrustedWithOptions(opts)
+        buildStatusItem()
+        buildTray()
+        restore()
+        spawnDispenser()
+        registerHotKey()
+        timers.append(Timer.scheduledTimer(withTimeInterval: 1.0 / 30, repeats: true) { [weak self] _ in self?.animate() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 0.15, repeats: true) { [weak self] _ in self?.track() })
+        timers.append(Timer.scheduledTimer(withTimeInterval: 2, repeats: true) { [weak self] _ in self?.poll() })
+        timers.forEach { RunLoop.main.add($0, forMode: .common) }
+        poll()
+    }
+
+    func applicationWillTerminate(_ n: Notification) { Backend.stop() }
+
+    // MARK: windows
+
+    var dashboard: NSWindow?
+    var webView: WKWebView?
+    var settings: NSWindow?
+
+    func openDashboard(_ thread: String?) {
+        let hash = thread.map { "#t=" + ($0.addingPercentEncoding(withAllowedCharacters: .urlFragmentAllowed) ?? $0) } ?? ""
+        let url = URL(string: base + "/" + hash)!
+        if dashboard == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 1180, height: 800), styleMask: [.titled, .closable, .resizable, .miniaturizable], backing: .buffered, defer: false)
+            w.title = "Mimetic"
+            w.isReleasedWhenClosed = false
+            w.appearance = NSAppearance(named: .darkAqua)
+            let web = WKWebView(frame: w.contentView!.bounds)
+            web.autoresizingMask = [.width, .height]
+            w.contentView?.addSubview(web)
+            w.center()
+            w.setFrameAutosaveName("MimeticDashboard")
+            dashboard = w
+            webView = web
+            web.load(URLRequest(url: url))
+        } else if let web = webView {
+            if thread != nil, let cur = web.url, cur.path == "/" {
+                web.evaluateJavaScript("location.hash = '\(hash)'", completionHandler: nil)
+            } else if web.url == nil || thread != nil {
+                web.load(URLRequest(url: url))
+            } else {
+                web.reload()
+            }
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        dashboard?.makeKeyAndOrderFront(nil)
+    }
+
+    func openSettings() {
+        if settings == nil {
+            let w = NSWindow(contentRect: NSRect(x: 0, y: 0, width: 460, height: 420), styleMask: [.titled, .closable], backing: .buffered, defer: false)
+            w.title = "Mimetic Settings"
+            w.isReleasedWhenClosed = false
+            w.contentViewController = NSHostingController(rootView: SettingsView())
+            w.center()
+            settings = w
+        }
+        NSApp.activate(ignoringOtherApps: true)
+        settings?.makeKeyAndOrderFront(nil)
+    }
+
+    // MARK: menu bar
+
+    func buildStatusItem() {
+        status = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        let img = NSImage(systemSymbolName: "drop.circle", accessibilityDescription: "Mimetic")
+        img?.isTemplate = true
+        status.button?.image = img
+        rebuildMenu()
+    }
+
+    func rebuildMenu() {
+        let m = NSMenu()
+        func item(_ title: String, _ key: String = "", mods: NSEvent.ModifierFlags = [], state: Bool? = nil, _ f: @escaping () -> Void) {
+            let a = MenuAction(f)
+            let i = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: key)
+            i.keyEquivalentModifierMask = mods
+            i.target = a
+            i.representedObject = a
+            if let s = state { i.state = s ? .on : .off }
+            m.addItem(i)
+        }
+        let attached = Set(drops.compactMap(\.attachment).map(\.threadId)).count
+        let head = NSMenuItem(title: !daemonUp ? "Starting the watcher…" : attached == 0 ? "No chats watched yet: drag a drop onto one" : attached == 1 ? "Watching 1 chat" : "Watching \(attached) chats", action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        m.addItem(head)
+        m.addItem(.separator())
+        if !AXIsProcessTrusted() {
+            item("Allow Accessibility so drops find their chat…") { openAccessibilitySettings() }
+        }
+        item("Drops on", state: on) { [weak self] in self?.setOn(!(self?.on ?? true)) }
+        item("Show every drop's name", "m", mods: [.command, .option], state: peeking) { [weak self] in self?.togglePeek() }
+        m.addItem(.separator())
+        item("Open Dashboard", "d", mods: [.command]) { [weak self] in self?.openDashboard(nil) }
+        item("Detach all drops") { [weak self] in self?.detachAll() }
+        m.addItem(.separator())
+        item("Settings…", ",", mods: [.command]) { [weak self] in self?.openSettings() }
+        item("Quit Mimetic", "q", mods: [.command]) { NSApp.terminate(nil) }
+        status.menu = m
+    }
+
+    func setOn(_ v: Bool) {
+        on = v
+        if !v { label.hide(); peek(false) }
+        track()
+        rebuildMenu()
+    }
+
+    // MARK: tray and dispenser
+
+    func buildTray() {
+        let bg = NSVisualEffectView()
+        bg.material = .hudWindow
+        bg.state = .active
+        bg.blendingMode = .behindWindow
+        bg.wantsLayer = true
+        bg.layer?.cornerRadius = 14
+        bg.layer?.masksToBounds = true
+        let t = NSTextField(labelWithString: "Drag a drop\nonto a chat")
+        t.font = .systemFont(ofSize: 11.5, weight: .medium)
+        t.textColor = NSColor.white.withAlphaComponent(0.85)
+        t.maximumNumberOfLines = 2
+        t.frame = NSRect(x: 52, y: 9, width: 118, height: 32)
+        bg.addSubview(t)
+        tray.contentView = bg
+        tray.level = .floating
+        tray.isMovableByWindowBackground = true
+        positionTray()
+    }
+
+    func positionTray() {
+        guard let s = NSScreen.main ?? NSScreen.screens.first else { return }
+        let f = s.visibleFrame
+        tray.setFrameOrigin(NSPoint(x: f.maxX - tray.frame.width - 18, y: f.minY + 18))
+    }
+
+    var traySlot: NSPoint { NSPoint(x: tray.frame.minX + 12, y: tray.frame.midY - Drop.size / 2) }
+
+    func spawnDispenser() {
+        let d = Drop(dispenser: true)
+        d.view.tone = .silver
+        wire(d)
+        drops.append(d)
+        d.panel.setFrameOrigin(traySlot)
+    }
+
+    func wire(_ d: Drop) {
+        d.view.onDragEnd = { [weak self, weak d] in if let d { self?.dropped(d) } }
+        d.view.onClick = { [weak self, weak d] in if let d { self?.clicked(d) } }
+        d.view.onRightClick = { [weak self, weak d] e in if let d { self?.contextMenu(d, e) } }
+        d.view.onHover = { [weak self, weak d] inside in
+            guard let self, let d else { return }
+            d.hovering = inside
+            if inside, !d.dispenser {
+                let (t, s) = self.describe(d)
+                self.label.show(t, s, beside: d.panel.frame)
+            } else {
+                self.label.hide()
+            }
+        }
+    }
+
+    func describe(_ d: Drop) -> (String, String) {
+        guard let a = d.attachment else { return ("Matching…", "") }
+        guard let t = threads[a.threadId] else { return (a.title, daemonUp ? "Not active in the last 30 days" : "The watcher is starting") }
+        let todos = t.todos.isEmpty ? "" : " · \(t.done) of \(t.todos.count) to-dos done"
+        return (t.title, Tone.of(t.state).label + todos)
+    }
+
+    // MARK: dropping
+
+    func dropped(_ d: Drop) {
+        let c = d.panel.frame.center
+        if tray.frame.insetBy(dx: -10, dy: -10).contains(c) {
+            if d.dispenser { d.panel.setFrameOrigin(traySlot) } else { remove(d) }
+            return
+        }
+        let p = toCG(c)
+        let wins = onscreenWindows()
+        guard let w = topWindow(at: p, in: wins) else {
+            if d.dispenser { d.panel.setFrameOrigin(traySlot) }
+            return
+        }
+        if var a = d.attachment, a.window == w.number {
+            // just moved along the same chat
+            a.dx = p.x - w.bounds.minX
+            a.dy = p.y - w.bounds.minY
+            pin(d, &a, pid: w.pid, at: p)
+            d.attachment = a
+            save()
+            return
+        }
+        if d.dispenser {
+            d.dispenser = false
+            spawnDispenser()
+        }
+        d.view.tone = .dull
+        d.view.thinking = true
+        Task { @MainActor in
+            let (title, texts) = await Task.detached { chatText(pid: w.pid, at: p) }.value
+            let cands = await Daemon.match(title: title, app: w.owner, texts: texts)
+            d.view.thinking = false
+            guard let cands, !cands.isEmpty else {
+                self.pick(d, w, p, [], note: cands == nil ? "The watcher isn't answering yet. Try again in a moment." : "No threads in the last 7 days.")
+                return
+            }
+            let top = cands[0]
+            let second = cands.count > 1 ? cands[1].score : 0
+            if top.score >= 0.25 && top.score >= second * 1.6 {
+                self.attach(d, top.id, top.title, w, p)
+            } else {
+                self.pick(d, w, p, cands, note: AXIsProcessTrusted() ? "Which thread is this chat?" : "Which thread is this chat? (Allow Accessibility for automatic matching)")
+            }
+        }
+    }
+
+    func pick(_ d: Drop, _ w: Win, _ p: CGPoint, _ cands: [Candidate], note: String) {
+        let m = NSMenu()
+        let head = NSMenuItem(title: note, action: nil, keyEquivalent: "")
+        head.isEnabled = false
+        m.addItem(head)
+        var actions: [MenuAction] = []
+        for c in cands.prefix(8) {
+            let a = MenuAction { [weak self] in self?.attach(d, c.id, c.title, w, p) }
+            actions.append(a)
+            let i = NSMenuItem(title: "\(c.title)  ·  \(c.app)", action: #selector(MenuAction.fire), keyEquivalent: "")
+            i.target = a
+            i.image = swatch(Tone.of(c.state))
+            m.addItem(i)
+        }
+        m.addItem(.separator())
+        if !AXIsProcessTrusted() {
+            let allow = MenuAction { [weak self] in self?.remove(d); openAccessibilitySettings() }
+            actions.append(allow)
+            let ai = NSMenuItem(title: "Allow Accessibility so drops find their chat…", action: #selector(MenuAction.fire), keyEquivalent: "")
+            ai.target = allow
+            m.addItem(ai)
+        }
+        let cancel = MenuAction { [weak self] in self?.remove(d) }
+        actions.append(cancel)
+        let ci = NSMenuItem(title: "Cancel", action: #selector(MenuAction.fire), keyEquivalent: "")
+        ci.target = cancel
+        m.addItem(ci)
+        NSApp.activate(ignoringOtherApps: true)
+        let chose = m.popUp(positioning: nil, at: NSPoint(x: Drop.size, y: Drop.size / 2), in: d.view)
+        withExtendedLifetime(actions) {}
+        if !chose { remove(d) }
+    }
+
+    func swatch(_ t: Tone) -> NSImage {
+        NSImage(size: NSSize(width: 12, height: 12), flipped: false) { r in
+            let v = DropView(frame: NSRect(x: 0, y: 0, width: r.width + 8, height: r.height + 8))
+            v.tone = t
+            NSGraphicsContext.current?.cgContext.translateBy(x: -4, y: -4)
+            v.draw(v.bounds)
+            return true
+        }
+    }
+
+    /// Tie the drop to the chat row under it, if there is one (needs Accessibility).
+    func pin(_ d: Drop, _ a: inout Attachment, pid: pid_t, at p: CGPoint) {
+        d.anchor = nil
+        d.clip = nil
+        a.anchorText = nil
+        a.ax = nil
+        a.ay = nil
+        guard AXIsProcessTrusted(), let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else { return }
+        d.anchor = row
+        d.clip = clipOf(row)
+        a.anchorText = text
+        a.ax = p.x - f.minX
+        a.ay = p.y - f.minY
+    }
+
+    func attach(_ d: Drop, _ id: String, _ title: String, _ w: Win, _ p: CGPoint) {
+        var a = Attachment(threadId: id, title: title, owner: w.owner, pid: w.pid, window: w.number, dx: p.x - w.bounds.minX, dy: p.y - w.bounds.minY)
+        pin(d, &a, pid: w.pid, at: p)
+        d.attachment = a
+        d.setSize(Drop.attachedSize)
+        d.view.tone = Tone.of(threads[id]?.state)
+        save()
+        let (t, s) = describe(d)
+        label.show("Watching: \(t)", s, beside: d.panel.frame)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 2.5) { [weak self, weak d] in
+            if let d, !d.hovering { self?.label.hide() }
+        }
+        poll()
+    }
+
+    func remove(_ d: Drop) {
+        d.panel.orderOut(nil)
+        drops.removeAll { $0 === d }
+        label.hide()
+        save()
+    }
+
+    func detachAll() {
+        for d in drops where !d.dispenser { d.panel.orderOut(nil) }
+        drops.removeAll { !$0.dispenser }
+        save()
+    }
+
+    // MARK: clicking
+
+    func clicked(_ d: Drop) {
+        guard !d.dispenser, let a = d.attachment else { return }
+        label.hide()
+        let pop = NSPopover()
+        pop.behavior = .transient
+        pop.contentViewController = NSHostingController(rootView: Card(
+            thread: threads[a.threadId], fallback: a.title, up: daemonUp,
+            open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
+            detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } }
+        ))
+        popover = pop
+        NSApp.activate(ignoringOtherApps: true)
+        pop.show(relativeTo: d.view.bounds, of: d.view, preferredEdge: .maxX)
+    }
+
+    func contextMenu(_ d: Drop, _ e: NSEvent) {
+        guard !d.dispenser, let a = d.attachment else { return }
+        let m = NSMenu()
+        let t = NSMenuItem(title: a.title, action: nil, keyEquivalent: "")
+        t.isEnabled = false
+        m.addItem(t)
+        let change = MenuAction { [weak self] in
+            guard let self else { return }
+            let p = toCG(d.panel.frame.center)
+            if let w = onscreenWindows().first(where: { $0.number == a.window }) {
+                Task { @MainActor in
+                    let cands = await Daemon.match(title: "", app: w.owner, texts: []) ?? []
+                    self.pick(d, w, p, cands, note: "Watch which thread instead?")
+                }
+            }
+        }
+        let detach = MenuAction { [weak self] in self?.remove(d) }
+        for (title, a) in [("Change thread…", change), ("Detach", detach)] {
+            let i = NSMenuItem(title: title, action: #selector(MenuAction.fire), keyEquivalent: "")
+            i.target = a
+            i.representedObject = a
+            m.addItem(i)
+        }
+        NSMenu.popUpContextMenu(m, with: e, for: d.view)
+    }
+
+    // MARK: keeping drops on their chats
+
+    func animate() {
+        for d in drops where d.panel.isVisible { d.view.phase += 0.08 }
+    }
+
+    func track() {
+        let wins = onscreenWindows()
+        for d in drops {
+            if d.dispenser {
+                if on && !d.view.dragging {
+                    d.panel.setFrameOrigin(traySlot)
+                    d.panel.orderFrontRegardless()
+                } else if !on {
+                    d.panel.orderOut(nil)
+                }
+                continue
+            }
+            guard let a = d.attachment, !d.view.dragging else { continue }
+            guard on, let w = wins.first(where: { $0.number == a.window }) else {
+                d.panel.orderOut(nil)
+                continue
+            }
+            var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
+            // on a chat row: follow the row, and hide while it's scrolled out of sight
+            if a.anchorText != nil, AXIsProcessTrusted() {
+                if d.anchor == nil, Date().timeIntervalSince(d.lastFind) > 1.5 {
+                    d.lastFind = Date()
+                    if let row = findRow(pid: a.pid, text: a.anchorText ?? "") { d.anchor = row; d.clip = clipOf(row) }
+                }
+                guard let row = d.anchor, let f = axFrame(row), f.width > 0, f.height > 0 else {
+                    d.anchor = nil
+                    d.panel.orderOut(nil)
+                    continue
+                }
+                let mid = CGPoint(x: f.midX, y: f.midY)
+                if !w.bounds.contains(mid) || (d.clip.flatMap(axFrame).map { !$0.contains(mid) } ?? false) {
+                    d.panel.orderOut(nil)
+                    continue
+                }
+                p = CGPoint(x: f.minX + min(a.ax ?? f.width - 14, f.width - 4), y: f.minY + min(a.ay ?? f.height / 2, f.height - 4))
+            }
+            // only when that chat is the window you'd see at that spot
+            guard topWindow(at: p, in: wins)?.number == w.number else {
+                d.panel.orderOut(nil)
+                continue
+            }
+            let c = toCocoa(p)
+            let half = d.panel.frame.width / 2
+            d.panel.setFrameOrigin(NSPoint(x: c.x - half, y: c.y - half))
+            d.panel.orderFrontRegardless()
+        }
+        if on { tray.orderFrontRegardless() } else { tray.orderOut(nil) }
+        if peeking { peek(true) }
+    }
+
+    func poll() {
+        Task { @MainActor in
+            let s = await Daemon.state()
+            let wasUp = daemonUp
+            daemonUp = s != nil
+            if let s { threads = s }
+            if s != nil { await Daemon.setWatched(drops.compactMap(\.attachment).map(\.threadId)) }
+            for d in drops where !d.view.metalReady { d.showTone(d.view.tone) }
+            for d in drops where !d.dispenser {
+                if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
+            }
+            if wasUp != daemonUp || s != nil { rebuildMenu() }
+        }
+    }
+
+    // MARK: ⌥⌘M: every drop's name at once
+
+    func togglePeek() {
+        peeking.toggle()
+        peek(peeking)
+        rebuildMenu()
+    }
+
+    func peek(_ show: Bool) {
+        let visible = drops.filter { !$0.dispenser && $0.panel.isVisible }
+        while peekLabels.count < visible.count { peekLabels.append(Label()) }
+        for (i, l) in peekLabels.enumerated() {
+            if show && i < visible.count {
+                let (t, s) = describe(visible[i])
+                l.show(t, s, beside: visible[i].panel.frame)
+            } else {
+                l.hide()
+            }
+        }
+    }
+
+    // MARK: saving
+
+    func save() {
+        let list = drops.compactMap(\.attachment)
+        let ids = list.map(\.threadId)
+        Task { await Daemon.setWatched(ids) }
+        if let data = try? JSONEncoder().encode(list) { try? data.write(to: savePath) }
+    }
+
+    /// Window numbers change when an app restarts, so a saved drop goes back on that app's
+    /// first window if its own is gone.
+    func restore() {
+        guard let data = try? Data(contentsOf: savePath), let list = try? JSONDecoder().decode([Attachment].self, from: data) else { return }
+        let wins = onscreenWindows()
+        for var a in list {
+            if !wins.contains(where: { $0.number == a.window }) {
+                guard let w = wins.first(where: { $0.layer == 0 && $0.owner == a.owner }) else { continue }
+                a.window = w.number
+                a.pid = w.pid
+            }
+            let d = Drop(dispenser: false)
+            d.attachment = a
+            d.view.tone = .dull
+            d.setSize(Drop.attachedSize)
+            wire(d)
+            drops.append(d)
+        }
+    }
+}
+
+// MARK: - Card shown when you click a drop
+
+struct Card: View {
+    let thread: ThreadInfo?
+    let fallback: String
+    let up: Bool
+    let open: () -> Void
+    let detach: () -> Void
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            Text(thread?.title ?? fallback).font(.headline).lineLimit(2)
+            if let t = thread {
+                Text("\(t.app) · \(Tone.of(t.state).label). \(t.why)").font(.caption).foregroundColor(.secondary)
+                if t.todos.isEmpty {
+                    Text("No to-dos from your words yet.").font(.callout).foregroundColor(.secondary)
+                } else {
+                    Text("TO-DOS · \(t.done) OF \(t.todos.count) DONE").font(.caption2).foregroundColor(.secondary)
+                    ForEach(Array(t.todos.prefix(8)), id: \.id) { x in
+                        HStack(alignment: .top, spacing: 7) {
+                            Image(systemName: x.status == "done" ? "checkmark.circle.fill" : x.status == "claimed" ? "circle.dashed" : "circle")
+                                .foregroundColor(x.status == "done" ? .green : x.status == "claimed" ? .blue : .secondary)
+                            Text(x.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+                        }
+                    }
+                    if t.todos.count > 8 { Text("and \(t.todos.count - 8) more").font(.caption).foregroundColor(.secondary) }
+                }
+                if let draft = t.draft, t.state != "done" {
+                    Text("WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)
+                    Text(draft).font(.system(.callout, design: .monospaced))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
+                    Text("Only drafted. Phase 1 never sends.").font(.caption2).foregroundColor(.secondary)
+                }
+            } else {
+                Text(up ? "This thread hasn't been active in the last 30 days." : "The watcher is starting. Try again in a moment.")
+                    .font(.callout).foregroundColor(.secondary)
+            }
+            HStack {
+                Button("Open in Mimetic", action: open)
+                Spacer()
+                Button("Detach", action: detach)
+            }
+        }
+        .padding(14)
+        .frame(width: 340)
+    }
+}
+
+/// Opens System Settings at Privacy & Security > Accessibility, with Mimetic added to the list.
+func openAccessibilitySettings() {
+    let opts = [kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String: true] as CFDictionary
+    _ = AXIsProcessTrustedWithOptions(opts)
+    if let u = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
+        NSWorkspace.shared.open(u)
+    }
+}
+
+// MARK: - Settings
+
+struct SettingsView: View {
+    @State private var anthropic = Keys.get("ANTHROPIC_API_KEY") ?? ""
+    @State private var typesafe = Keys.get("TYPESAFE_API_KEY") ?? ""
+    @State private var atLogin = SMAppService.mainApp.status == .enabled
+    @State private var note = ""
+    @State private var hooksNote = ""
+    @State private var judge = UserDefaults.standard.string(forKey: "judge") ?? "off"
+    @State private var judgeNote = ""
+    @State private var providers: [String: ProviderStatus] = [:]
+    @State private var checking = true
+
+    func loadProviders() async {
+        checking = true
+        providers = await Daemon.providers()
+        checking = false
+    }
+
+    /// Opens Terminal on the provider's own login (claude auth login / codex login), the same
+    /// way T3 Code has you sign in. Mimetic never sees the password or token.
+    func signIn(_ k: String, _ st: ProviderStatus) {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("mimetic")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = dir.appendingPathComponent("sign-in-\(k).command")
+        let bin = st.path.map { "'\($0)'" } ?? k
+        let args = k == "claude" ? "auth login" : "login"
+        let script = "#!/bin/zsh -l\n\(bin) \(args)\necho\necho 'Done. Close this window and click Check again in Mimetic.'\n"
+        try? script.write(to: f, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
+        NSWorkspace.shared.open(f)
+        judgeNote = "Finish signing in in the Terminal window, then click Check again."
+    }
+
+    var inApplications: Bool {
+        let p = Bundle.main.bundlePath
+        return !p.contains("/AppTranslocation/") && !p.contains("/Volumes/") && (p.hasPrefix("/Applications/") || p.contains("/Applications/"))
+    }
+
+    var body: some View {
+        Form {
+            Section {
+                Text("Mimetic watches your Claude Code, T3 Code and Codex threads on this Mac. It only reads: it never types into a chat.")
+                    .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+            }
+            Section(header: Text("Connect your coding apps")) {
+                Text("Adds Mimetic's hook to Claude Code and Codex so it hears when an agent stops. Your other hooks are kept and a backup is saved next to each file.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                HStack {
+                    Button("Connect Claude Code and Codex") {
+                        hooksNote = inApplications
+                            ? Backend.run(["hooks", "--apply"]).trimmingCharacters(in: .whitespacesAndNewlines)
+                            : "Move Mimetic to your Applications folder first, then try again, so the hooks point at a place that stays put."
+                    }
+                    Spacer()
+                }
+                if !hooksNote.isEmpty { Text(hooksNote).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            }
+            Section(header: Text("AI judge: sign in like T3 Code")) {
+                Text("Mimetic asks Claude Code or Codex whether each to-do is really done, using the sign-in you already have there. No keys or passwords go to Mimetic.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(["claude", "codex"], id: \.self) { k in
+                    HStack {
+                        Text(k == "claude" ? "Claude (Claude Code)" : "ChatGPT (Codex)")
+                        Spacer()
+                        if let st = providers[k] {
+                            if st.signed_in {
+                                SwiftUI.Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
+                            } else if st.installed {
+                                Button("Sign in…") { signIn(k, st) }
+                            } else {
+                                Button("Install…") { NSWorkspace.shared.open(URL(string: k == "claude" ? "https://code.claude.com/docs/en/setup" : "https://github.com/openai/codex")!) }
+                            }
+                        } else {
+                            Text(checking ? "Checking…" : "Start the watcher first").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+                Picker("Check my chats with", selection: $judge) {
+                    Text("Off (word matching)").tag("off")
+                    Text("Claude").tag("claude")
+                    Text("Codex").tag("codex")
+                }
+                .onChange(of: judge) { v in
+                    UserDefaults.standard.set(v, forKey: "judge")
+                    Backend.restart()
+                    judgeNote = v == "off" ? "Off. Mimetic matches words, which is often wrong." : "The watcher restarted. Chats with a drop get checked within a couple of minutes."
+                }
+                HStack {
+                    Button("Check again") { Task { await loadProviders() } }
+                    Spacer()
+                }
+                if !judgeNote.isEmpty { Text(judgeNote).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true) }
+            }
+            Section(header: Text("Keys (optional, saved in your Keychain)")) {
+                SecureField("Anthropic API key: better to-dos", text: $anthropic)
+                SecureField("TypeSafe API key: Jev judges every event", text: $typesafe)
+                HStack {
+                    Button("Save and restart the watcher") {
+                        Keys.set("ANTHROPIC_API_KEY", anthropic)
+                        Keys.set("TYPESAFE_API_KEY", typesafe)
+                        if Backend.owned || Backend.binary != nil {
+                            Backend.restart()
+                            note = "Saved. The watcher restarted with your keys."
+                        } else {
+                            note = "Saved. Restart Mimetic to use them."
+                        }
+                    }
+                    Spacer()
+                }
+                if !note.isEmpty { Text(note).font(.caption).foregroundColor(.secondary) }
+            }
+            Section {
+                Toggle("Open Mimetic when you log in", isOn: $atLogin)
+                    .onChange(of: atLogin) { v in
+                        do { if v { try SMAppService.mainApp.register() } else { try SMAppService.mainApp.unregister() } } catch { atLogin = !v }
+                    }
+                Text("Log: ~/Library/Logs/mimetic.log").font(.caption).foregroundColor(.secondary).textSelection(.enabled)
+            }
+        }
+        .formStyle(.grouped)
+        .task { await loadProviders() }
+        .frame(width: 460)
+        .fixedSize(horizontal: false, vertical: true)
+    }
+}
+
+// MARK: - Hot key
+
+var hotKeyRef: EventHotKeyRef?
+
+func registerHotKey() {
+    var spec = EventTypeSpec(eventClass: OSType(kEventClassKeyboard), eventKind: UInt32(kEventHotKeyPressed))
+    InstallEventHandler(GetApplicationEventTarget(), { _, _, _ in
+        DispatchQueue.main.async { AppDelegate.shared?.togglePeek() }
+        return noErr
+    }, 1, &spec, nil, nil)
+    let id = EventHotKeyID(signature: OSType(0x4D494D45), id: 1)
+    RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
+}
+
+// MARK: - Start
+
+let app = NSApplication.shared
+let delegate = AppDelegate()
+app.delegate = delegate
+app.setActivationPolicy(.accessory)
+app.run()

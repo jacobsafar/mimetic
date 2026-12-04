@@ -1,0 +1,433 @@
+use mimetic::{engine::Engine, extract::Extractor, ledger::Ledger, model::Harness, triage::Judge};
+
+fn engine() -> Engine {
+    Engine::new(
+        Ledger::memory().unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    )
+}
+
+fn fixture(name: &str) -> String {
+    format!("{}/tests/fixtures/{name}", env!("CARGO_MANIFEST_DIR"))
+}
+
+#[tokio::test]
+async fn claude_thread_gets_todos_proof_and_a_nudge() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.id, "5f1c2b7e-claude-sample");
+    let texts: Vec<&str> = t.todos.iter().map(|x| x.text.as_str()).collect();
+    assert!(
+        texts.contains(&"Tests for the webhook handler"),
+        "{texts:?}"
+    );
+    assert!(
+        !texts.iter().any(|x| x.contains("/clear")),
+        "injected command became a to-do"
+    );
+
+    // a passing test run is proof; the agent's "All done!" alone is not
+    let tests = t
+        .todos
+        .iter()
+        .find(|x| x.text == "Tests for the webhook handler")
+        .unwrap();
+    assert_eq!(tests.status, "done");
+    assert_eq!(tests.evidence[0].at.line, 6);
+    let pr = t
+        .todos
+        .iter()
+        .find(|x| x.text == "Open a PR when green")
+        .unwrap();
+    assert_ne!(pr.status, "done");
+
+    let nudge = e.on_stop(&t.id).unwrap().expect("should want to nudge");
+    assert!(
+        nudge.remaining.iter().any(|r| r == "Open a PR when green"),
+        "{:?}",
+        nudge.remaining
+    );
+    assert!(
+        nudge.draft.contains("more. can you finish those?"),
+        "names at most three: {}",
+        nudge.draft
+    );
+    assert!(nudge.draft.starts_with("nice."));
+}
+
+#[tokio::test]
+async fn codex_rollout_is_read_and_env_context_is_ignored() {
+    let mut e = engine();
+    e.ingest_file(Harness::Codex, &fixture("codex.jsonl"))
+        .await
+        .unwrap();
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.id, "019a-codex-sample");
+    assert_eq!(t.cwd.as_deref(), Some("/Users/you/acme/swing-api"));
+    let texts: Vec<&str> = t.todos.iter().map(|x| x.text.as_str()).collect();
+    assert_eq!(
+        texts,
+        vec![
+            "Migrate the auth tests to vitest, keep coverage >= 85%",
+            "Delete the jest config"
+        ]
+    );
+    assert_eq!(t.todos[0].status, "done");
+    assert_eq!(t.todos[1].status, "open");
+}
+
+#[tokio::test]
+async fn reingest_only_reads_new_lines() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.jsonl");
+    let src = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    let lines: Vec<&str> = src.lines().collect();
+    std::fs::write(&p, lines[..3].join("\n") + "\n").unwrap();
+    let mut e = engine();
+    let path = p.to_string_lossy().to_string();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let before = e.ledger.todos("5f1c2b7e-claude-sample").unwrap().len();
+    // append the rest, plus a half-written line that must wait
+    std::fs::write(&p, src.clone() + "{\"type\":\"user\",\"mess").unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let todos = e.ledger.todos("5f1c2b7e-claude-sample").unwrap();
+    assert_eq!(
+        todos.len(),
+        before,
+        "the prompt must not be extracted twice"
+    );
+    assert_eq!(todos.iter().filter(|t| t.status == "done").count(), 1);
+    let (_, lines_read) = e.ledger.offset(&path).unwrap();
+    assert_eq!(lines_read, 7);
+}
+
+#[tokio::test]
+async fn stop_hook_payload_triggers_a_verdict() {
+    let mut e = engine();
+    let payload = serde_json::json!({
+        "session_id": "5f1c2b7e-claude-sample",
+        "hook_event_name": "Stop",
+        "transcript_path": fixture("claude.jsonl"),
+        "cwd": "/Users/you/acme/web",
+        "stop_hook_active": false
+    });
+    let n = e.on_hook(Harness::Claude, &payload).await.unwrap();
+    assert!(n.is_some());
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.state, "would_nudge");
+    assert_eq!(t.verdicts.last().unwrap().kind, "would_nudge");
+}
+
+#[tokio::test]
+async fn relayed_agent_briefs_are_not_your_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("sub.jsonl");
+    let brief = "[T3 Code: the agent in T3 thread Sprout Game sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
+    let line = serde_json::json!({"type":"user","sessionId":"sub-1","cwd":"/Users/you/.t3/scratch/x","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":brief}});
+    std::fs::write(&p, line.to_string() + "\n").unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let t = &e.ledger.threads().unwrap()[0];
+    assert!(t.todos.is_empty(), "{:?}", t.todos);
+    assert_eq!(t.origin, "agent");
+    assert_eq!(t.title.as_deref(), Some("Draw the sprout tiles"));
+    assert_eq!(e.seen["sub-1"][0].verdict, "brief");
+}
+
+#[tokio::test]
+async fn edits_are_not_proof_of_unrelated_todos() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("t.jsonl");
+    let lines = [
+        serde_json::json!({"type":"user","sessionId":"s2","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a settings screen. Fix the login crash."}}),
+        serde_json::json!({"type":"assistant","sessionId":"s2","message":{"role":"assistant","content":[{"type":"tool_use","id":"a","name":"Bash","input":{"command":"sed -i s/foo/bar/ settings.ts"}}]}}),
+        serde_json::json!({"type":"user","sessionId":"s2","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"a","content":"settings screen 3 passed"}]}}),
+    ];
+    std::fs::write(
+        &p,
+        lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let todos = e.ledger.todos("s2").unwrap();
+    assert_eq!(todos.len(), 2);
+    assert!(
+        todos.iter().all(|t| t.status != "done"),
+        "a sed edit is not a check: {todos:?}"
+    );
+}
+
+#[tokio::test]
+async fn codex_reads_message_items_and_legacy_rollouts() {
+    let dir = tempfile::tempdir().unwrap();
+    // current shape, with the user's words only as a response_item message (and duplicated)
+    let p = dir
+        .path()
+        .join("rollout-2026-11-03T10-00-00-0199aaaa-bbbb-cccc-dddd-eeeeffff0000.jsonl");
+    let msg = serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"fix the flaky login test"}]});
+    let lines = [
+        serde_json::json!({"timestamp":"t","type":"response_item","payload":msg}),
+        serde_json::json!({"timestamp":"t","type":"event_msg","payload":{"type":"user_message","message":"fix the flaky login test"}}),
+        serde_json::json!({"timestamp":"t","type":"response_item","payload":{"type":"function_call_output","call_id":"c","output":"Exit code: 1\nOutput:\nboom"}}),
+    ];
+    std::fs::write(
+        &p,
+        lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let mut e = engine();
+    let n = e
+        .ingest_file(Harness::Codex, &p.to_string_lossy())
+        .await
+        .unwrap();
+    assert_eq!(n, 2, "one prompt (deduplicated) and one result");
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.id, "0199aaaa-bbbb-cccc-dddd-eeeeffff0000");
+    assert_eq!(t.todos.len(), 1);
+    assert_eq!(e.seen[&t.id][1].verdict, "failed");
+
+    // legacy: header line then bare items
+    let p = dir.path().join("rollout-old.jsonl");
+    let lines = [
+        serde_json::json!({"id":"legacy-1","timestamp":"t","instructions":""}),
+        serde_json::json!({"type":"message","role":"user","content":[{"type":"input_text","text":"add dark mode"}]}),
+    ];
+    std::fs::write(
+        &p,
+        lines
+            .iter()
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Codex, &p.to_string_lossy())
+        .await
+        .unwrap();
+    assert_eq!(e.ledger.todos("legacy-1").unwrap().len(), 1);
+}
+
+#[test]
+fn reads_t3_titles_and_subagents() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    db.execute_batch(r#"
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, updated_at TEXT);
+        CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, payload_json TEXT);
+        CREATE TABLE projection_projects(project_id TEXT, title TEXT);
+        INSERT INTO projection_projects VALUES('p1','No project');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t1','p1','New Personal Project Kickoff',NULL,NULL,'{"lineage":{},"lastVisitedAt":"2026-12-04T00:03:00Z"}','2026-12-04');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t2','p1','Art: glass + cloth',NULL,NULL,'{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}','2026-12-03');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t3','p1','Gone',NULL,'2026-01-01',NULL,NULL);
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('a','t1','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-1"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('b','t1','{"nativeThreadRef":{"driver":"antigravity","nativeId":"other"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('c','t2','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-2"}}');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('d','t3','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-3"}}');
+    "#).unwrap();
+    let m = mimetic::t3::read_from(&db).unwrap();
+    assert_eq!(m.len(), 2);
+    assert_eq!(m["sess-1"].title, "New Personal Project Kickoff");
+    assert!(!m["sess-1"].subagent);
+    assert!(m["sess-2"].subagent);
+    assert_eq!(m["sess-2"].parent.as_deref(), Some("t1"));
+    assert_eq!(
+        m["sess-1"].last_visited.as_deref(),
+        Some("2026-12-04T00:03:00Z")
+    );
+    assert_eq!(m["sess-2"].last_visited.as_deref(), Some("2026-12-03"));
+}
+
+#[tokio::test]
+async fn t3_title_wins_and_exact_sidebar_text_matches() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    e.t3.insert(
+        "5f1c2b7e-claude-sample".into(),
+        mimetic::t3::T3Thread {
+            thread_id: "t1".into(),
+            title: "Billing kickoff".into(),
+            project: Some("web".into()),
+            subagent: false,
+            parent: None,
+            archived: false,
+            settled: false,
+            last_visited: None,
+        },
+    );
+    let st = mimetic::view::state(&e, 9999, true).unwrap();
+    assert_eq!(st.threads[0].title, "Billing kickoff");
+    assert_eq!(st.threads[0].app, "T3 Code");
+    let req = mimetic::view::MatchRequest {
+        texts: vec!["Billing kickoff".into()],
+        window_title: "T3 Code".into(),
+        app: "T3 Code".into(),
+    };
+    let c = mimetic::view::match_chat(&e, &req).unwrap();
+    assert!(c[0].score >= 2.0, "{}", c[0].score);
+}
+
+#[tokio::test]
+async fn a_drop_on_t3_lists_only_t3_threads_most_recently_opened_first() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    e.ingest_file(Harness::Codex, &fixture("codex.jsonl"))
+        .await
+        .unwrap();
+    let t = |title: &str, at: &str| mimetic::t3::T3Thread {
+        thread_id: title.into(),
+        title: title.into(),
+        project: None,
+        subagent: false,
+        parent: None,
+        archived: false,
+        settled: false,
+        last_visited: Some(at.into()),
+    };
+    e.t3.insert(
+        "5f1c2b7e-claude-sample".into(),
+        t("Older", "2026-12-01T00:00:00Z"),
+    );
+    e.t3.insert(
+        "019a-codex-sample".into(),
+        t("Open now", "2026-12-04T00:00:00Z"),
+    );
+    let req = mimetic::view::MatchRequest {
+        texts: vec![],
+        window_title: String::new(),
+        app: "T3 Code".into(),
+    };
+    let c = mimetic::view::match_chat(&e, &req).unwrap();
+    assert_eq!(
+        c.iter().map(|x| x.title.as_str()).collect::<Vec<_>>(),
+        vec!["Open now", "Older"]
+    );
+}
+
+#[test]
+fn coordinator_notes_are_relayed_not_yours() {
+    assert!(mimetic::transcript::is_relayed(
+        "The note below was written by the coordinator session, not typed by a person. Fix the export."
+    ));
+    assert!(mimetic::transcript::is_relayed(
+        "<coordinator-relay><note>Do it</note></coordinator-relay>"
+    ));
+    assert!(!mimetic::transcript::is_relayed("Fix the export button"));
+}
+
+#[tokio::test]
+async fn an_old_ledger_is_rechecked_and_the_feed_survives_a_restart() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        let pid = l
+            .add_prompt(
+                "t",
+                "create mode 100644 firebase.json\nbuild to my phone",
+                &at,
+            )
+            .unwrap();
+        l.add_todo("t", pid, "Create mode 100644 firebase.json")
+            .unwrap();
+        let keep = l.add_todo("t", pid, "Build to my phone").unwrap();
+        l.mark(
+            keep,
+            "claimed",
+            Some(mimetic::ledger::Evidence {
+                note: "claimed: plants are just money".into(),
+                at: at.clone(),
+            }),
+        )
+        .unwrap();
+        l.add_seen(
+            "t",
+            None,
+            1,
+            "user_prompt",
+            "build to my phone",
+            "to-dos",
+            None,
+            200,
+        )
+        .unwrap();
+    }
+    let e = Engine::new(
+        Ledger::open(&db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    );
+    let todos = e.ledger.todos("t").unwrap();
+    assert_eq!(todos.len(), 1, "{todos:?}");
+    assert_eq!(
+        (todos[0].text.as_str(), todos[0].status.as_str()),
+        ("Build to my phone", "open")
+    );
+    assert_eq!(e.seen["t"][0].verdict, "to-dos");
+}
+
+#[tokio::test]
+async fn the_judges_answer_replaces_the_guesswork() {
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))
+        .await
+        .unwrap();
+    let id = e.ledger.threads().unwrap()[0].id.clone();
+    let (prompt, ids) = e.review_prompt(&id).unwrap().expect("something to judge");
+    assert!(
+        prompt.contains("TO-DOS") && prompt.contains("L6 result"),
+        "{prompt}"
+    );
+    let n = ids.len();
+    // 1: done on the passing test run (line 6); 2: claimed with a made-up line stays as it was;
+    // last: not a to-do at all
+    let answer = format!(
+        "Sure:\n```json\n[{{\"id\":1,\"status\":\"done\",\"line\":6,\"why\":\"tests passed\"}},{{\"id\":2,\"status\":\"done\",\"line\":999}},{{\"id\":{n},\"status\":\"not_a_todo\"}}]\n```"
+    );
+    let before = e.ledger.todos(&id).unwrap();
+    e.apply_review(&id, &ids, &answer, "claude").unwrap();
+    let after = e.ledger.todos(&id).unwrap();
+    assert_eq!(after[0].status, "done");
+    assert!(
+        after[0].evidence[0]
+            .note
+            .starts_with("claude: tests passed"),
+        "{:?}",
+        after[0].evidence
+    );
+    assert_eq!(after[1].status, before[1].status);
+    assert_eq!(after[n - 1].status, "dropped");
+    let v = mimetic::view::state(&e, 7, true).unwrap();
+    let shown = serde_json::to_value(&v).unwrap()["threads"][0]["todos"]
+        .as_array()
+        .unwrap()
+        .len();
+    assert_eq!(shown, n - 1);
+}

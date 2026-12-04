@@ -1,0 +1,662 @@
+use anyhow::{Result, bail};
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    routing::{get, post},
+};
+use clap::{Parser, Subcommand};
+use mimetic::{
+    engine::Engine,
+    extract::Extractor,
+    hooks,
+    ledger::{Ledger, Thread},
+    model::Harness,
+    transcript,
+    triage::Judge,
+};
+use notify::{RecursiveMode, Watcher};
+use serde_json::{Value, json};
+use std::io::Read;
+use std::sync::Arc;
+use tokio::sync::Mutex;
+
+#[derive(Parser)]
+#[command(
+    name = "mimetic",
+    about = "An overwatcher for your AI coding threads (phase 1: read-only)"
+)]
+struct Cli {
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// Run the local daemon: receives hooks and tails Claude Code and Codex transcripts.
+    Daemon {
+        /// Only listen for hooks; don't watch ~/.claude/projects and ~/.codex/sessions.
+        #[arg(long)]
+        no_watch: bool,
+    },
+    /// Called by a harness hook. Forwards stdin to the daemon and never blocks the thread.
+    Hook {
+        #[arg(long)]
+        harness: String,
+    },
+    /// Show every thread Mimetic is watching, with its to-dos and proof.
+    Status {
+        #[arg(long)]
+        json: bool,
+    },
+    /// Process one transcript file directly, without the daemon. Handy for trying it out.
+    Ingest {
+        path: String,
+        /// claude or codex. Guessed from the path when left out.
+        #[arg(long)]
+        harness: Option<String>,
+        /// Keep the results in memory instead of the real ledger.
+        #[arg(long)]
+        dry: bool,
+        /// Act as if the agent stopped at the end, and show what Mimetic would say.
+        #[arg(long)]
+        stop: bool,
+    },
+    /// Add Mimetic's hook to Claude Code and Codex. Shows the change unless --apply is given.
+    Hooks {
+        #[arg(long)]
+        apply: bool,
+    },
+    /// Open the Mimetic window, starting the daemon first if it isn't running.
+    App,
+    /// Delete the ledger so every thread is read again from scratch on the next start.
+    Reset {
+        #[arg(long)]
+        yes: bool,
+    },
+}
+
+#[tokio::main]
+async fn main() -> Result<()> {
+    match Cli::parse().cmd {
+        Cmd::Daemon { no_watch } => daemon(!no_watch).await,
+        Cmd::Hook { harness } => {
+            hook(&harness).await;
+            Ok(())
+        }
+        Cmd::Status { json } => status(json),
+        Cmd::Ingest {
+            path,
+            harness,
+            dry,
+            stop,
+        } => ingest(&path, harness, dry, stop).await,
+        Cmd::Hooks { apply } => install(apply),
+        Cmd::App => app().await,
+        Cmd::Reset { yes } => reset(yes),
+    }
+}
+
+type Shared = Arc<Mutex<Engine>>;
+
+async fn daemon(watch: bool) -> Result<()> {
+    let ledger = Ledger::open(&mimetic::db_path())?;
+    let engine = Engine::new(ledger, Extractor::from_env(), Judge::from_env());
+    eprintln!(
+        "mimetic: ledger {} · to-dos by {} · triage by {} · read-only",
+        mimetic::db_path().display(),
+        engine.extractor.name(),
+        engine.judge.name()
+    );
+    let shared: Shared = Arc::new(Mutex::new(engine));
+    if watch {
+        spawn_watcher(shared.clone())?;
+        tokio::spawn(backfill(shared.clone()));
+        tokio::spawn(t3_titles(shared.clone()));
+        if let Some(p) = mimetic::judge_cli::Provider::from_env() {
+            eprintln!("mimetic: the judge is {} (your own sign-in)", p.name());
+            tokio::spawn(reviews(shared.clone(), p));
+        }
+    }
+    let app = Router::new()
+        .route(
+            "/",
+            get(|| async { axum::response::Html(include_str!("../ui/index.html")) }),
+        )
+        .route(
+            "/metal.js",
+            get(|| async {
+                (
+                    [(
+                        axum::http::header::CONTENT_TYPE,
+                        "text/javascript; charset=utf-8",
+                    )],
+                    include_str!("../ui/metal.js"),
+                )
+            }),
+        )
+        .route(
+            "/drop.html",
+            get(|| async { axum::response::Html(include_str!("../ui/drop.html")) }),
+        )
+        .route("/api/state", get(api_state))
+        .route("/api/match", post(api_match))
+        .route("/api/watched", post(api_watched))
+        .route(
+            "/api/providers",
+            get(|| async { Json(mimetic::judge_cli::status().await) }),
+        )
+        .route("/api/review", post(api_review))
+        .route("/hook/{harness}", post(on_hook))
+        .route("/threads", get(threads))
+        .route("/health", get(|| async { "ok" }))
+        .with_state(shared);
+    let addr = ("127.0.0.1", mimetic::port());
+    let listener = tokio::net::TcpListener::bind(addr).await?;
+    eprintln!("mimetic: listening on http://127.0.0.1:{}", mimetic::port());
+    axum::serve(listener, app).await?;
+    Ok(())
+}
+
+async fn on_hook(
+    State(s): State<Shared>,
+    Path(h): Path<String>,
+    Json(body): Json<Value>,
+) -> Json<Value> {
+    let Some(harness) = Harness::parse(&h) else {
+        return Json(json!({"error": "unknown harness"}));
+    };
+    let mut e = s.lock().await;
+    match e.on_hook(harness, &body).await {
+        Ok(Some(n)) => {
+            eprintln!("mimetic: would nudge {}: {}", n.thread, n.draft);
+            Json(json!({"would_nudge": n}))
+        }
+        Ok(None) => Json(json!({})),
+        Err(err) => {
+            eprintln!("mimetic: hook error: {err:#}");
+            Json(json!({"error": err.to_string()}))
+        }
+    }
+}
+
+async fn threads(State(s): State<Shared>) -> Json<Value> {
+    let e = s.lock().await;
+    Json(
+        json!({"threads": e.ledger.threads().unwrap_or_default(), "stats": e.stats, "attention": e.attention.len()}),
+    )
+}
+
+#[derive(serde::Deserialize)]
+struct StateQuery {
+    days: Option<i64>,
+    /// true / 1 / yes
+    all: Option<String>,
+}
+
+async fn api_state(
+    State(s): State<Shared>,
+    axum::extract::Query(q): axum::extract::Query<StateQuery>,
+) -> Json<Value> {
+    let e = s.lock().await;
+    match mimetic::view::state(
+        &e,
+        q.days.unwrap_or(7),
+        q.all
+            .as_deref()
+            .is_some_and(|a| matches!(a, "true" | "1" | "yes")),
+    ) {
+        Ok(v) => Json(serde_json::to_value(v).unwrap_or_default()),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+#[derive(serde::Deserialize)]
+struct Watched {
+    ids: Vec<String>,
+}
+
+async fn api_watched(State(s): State<Shared>, Json(w): Json<Watched>) -> Json<Value> {
+    let e = s.lock().await;
+    match e.ledger.set_watched(&w.ids) {
+        Ok(()) => Json(json!({"watched": w.ids.len()})),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+async fn api_match(
+    State(s): State<Shared>,
+    Json(req): Json<mimetic::view::MatchRequest>,
+) -> Json<Value> {
+    let e = s.lock().await;
+    match mimetic::view::match_chat(&e, &req) {
+        Ok(c) => Json(json!({"candidates": c})),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+fn roots() -> Vec<(std::path::PathBuf, Harness)> {
+    let home = dirs::home_dir().unwrap_or_default();
+    vec![
+        (home.join(".claude/projects"), Harness::Claude),
+        (home.join(".codex/sessions"), Harness::Codex),
+    ]
+}
+
+/// On start, read transcripts touched in the last MIMETIC_BACKFILL_HOURS (default 48), oldest
+/// first, so the app shows your recent threads right away instead of only new activity.
+async fn backfill(shared: Shared) {
+    let hours: u64 = std::env::var("MIMETIC_BACKFILL_HOURS")
+        .ok()
+        .and_then(|h| h.parse().ok())
+        .unwrap_or(48);
+    let cutoff = std::time::SystemTime::now() - std::time::Duration::from_secs(hours * 3600);
+    let mut files = Vec::new();
+    for (root, h) in roots() {
+        walk(&root, &mut |p| {
+            if p.extension().is_some_and(|x| x == "jsonl")
+                && let Ok(m) = p.metadata().and_then(|m| m.modified())
+                && m >= cutoff
+            {
+                files.push((m, h, p.to_string_lossy().to_string()));
+            }
+        });
+    }
+    files.sort_by_key(|f| f.0);
+    eprintln!(
+        "mimetic: reading {} transcripts from the last {hours} h",
+        files.len()
+    );
+    for (_, h, p) in files {
+        let mut e = shared.lock().await;
+        if let Err(err) = e.ingest_file(h, &p).await {
+            eprintln!("mimetic: {p}: {err:#}");
+        }
+    }
+    eprintln!("mimetic: caught up");
+}
+
+/// Refresh T3 Code's thread titles every 30 s. The read happens off the lock; T3's database is
+/// large and busy, so it's opened read-only and only the small title query runs.
+#[derive(serde::Deserialize)]
+struct ReviewReq {
+    id: String,
+}
+
+/// Ask the judge about one thread now.
+async fn api_review(State(s): State<Shared>, Json(r): Json<ReviewReq>) -> Json<Value> {
+    let Some(p) = mimetic::judge_cli::Provider::from_env() else {
+        return Json(
+            json!({"error": "No judge: sign in to Claude Code or Codex in Mimetic's Settings and pick one."}),
+        );
+    };
+    match review(&s, p, &r.id).await {
+        Ok(n) => Json(json!({"changed": n})),
+        Err(err) => Json(json!({"error": format!("{err:#}")})),
+    }
+}
+
+async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result<usize> {
+    // build the question under the lock, ask without it (it takes a while), apply under it
+    let Some((prompt, ids)) = s.lock().await.review_prompt(id)? else {
+        return Ok(0);
+    };
+    let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+    s.lock().await.apply_review(id, &ids, &answer, p.name())
+}
+
+/// Watched chats get judged when something new happened in them, at most every 2 minutes each.
+async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
+    let mut last: std::collections::HashMap<String, (u64, std::time::Instant)> = Default::default();
+    loop {
+        tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+        let due: Vec<(String, u64)> = {
+            let e = s.lock().await;
+            let watched = e.ledger.watched().unwrap_or_default();
+            watched
+                .into_iter()
+                .filter_map(|id| {
+                    let mark = e.seen.get(&id).and_then(|q| q.back()).map(|x| x.line)?;
+                    match last.get(&id) {
+                        Some((m, at)) if *m == mark || at.elapsed().as_secs() < 120 => None,
+                        _ => Some((id, mark)),
+                    }
+                })
+                .collect()
+        };
+        for (id, mark) in due {
+            last.insert(id.clone(), (mark, std::time::Instant::now()));
+            match review(&s, p, &id).await {
+                Ok(n) => eprintln!(
+                    "mimetic: {} checked {}: {n} to-dos changed",
+                    p.name(),
+                    short(&id)
+                ),
+                Err(err) => eprintln!(
+                    "mimetic: {} couldn't check {}: {err:#}",
+                    p.name(),
+                    short(&id)
+                ),
+            }
+        }
+    }
+}
+
+async fn t3_titles(shared: Shared) {
+    loop {
+        let map = tokio::task::spawn_blocking(mimetic::t3::load)
+            .await
+            .unwrap_or_default();
+        if !map.is_empty() {
+            shared.lock().await.t3 = map;
+        }
+        tokio::time::sleep(std::time::Duration::from_secs(30)).await;
+    }
+}
+
+fn walk(dir: &std::path::Path, f: &mut dyn FnMut(&std::path::Path)) {
+    let Ok(rd) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in rd.flatten() {
+        let p = entry.path();
+        if p.is_dir() {
+            walk(&p, f);
+        } else {
+            f(&p);
+        }
+    }
+}
+
+async fn healthy(c: &reqwest::Client, base: &str) -> bool {
+    c.get(format!("{base}/health"))
+        .send()
+        .await
+        .map(|r| r.status().is_success())
+        .unwrap_or(false)
+}
+
+async fn app() -> Result<()> {
+    let base = format!("http://127.0.0.1:{}", mimetic::port());
+    let c = reqwest::Client::builder()
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(2))
+        .build()?;
+    if !healthy(&c, &base).await {
+        let log = dirs::home_dir()
+            .map(|h| {
+                if cfg!(target_os = "macos") {
+                    h.join("Library/Logs/mimetic.log")
+                } else {
+                    h.join(".mimetic.log")
+                }
+            })
+            .unwrap_or_else(|| std::env::temp_dir().join("mimetic.log"));
+        if let Some(d) = log.parent() {
+            std::fs::create_dir_all(d)?;
+        }
+        let out = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&log)?;
+        std::process::Command::new(std::env::current_exe()?)
+            .arg("daemon")
+            .stdin(std::process::Stdio::null())
+            .stdout(out.try_clone()?)
+            .stderr(out)
+            .spawn()?;
+        eprintln!("mimetic: started the daemon (log: {})", log.display());
+        let mut up = false;
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            if healthy(&c, &base).await {
+                up = true;
+                break;
+            }
+        }
+        if !up {
+            bail!("the daemon didn't start; see {}", log.display());
+        }
+    }
+    open_window(&base);
+    println!("Mimetic is at {base}");
+    Ok(())
+}
+
+/// A chromeless window when Chrome, Edge, Brave or Arc is installed, else the default browser.
+fn open_window(url: &str) {
+    let app_arg = format!("--app={url}");
+    if cfg!(target_os = "macos") {
+        for b in [
+            "Google Chrome",
+            "Microsoft Edge",
+            "Brave Browser",
+            "Chromium",
+        ] {
+            let ok = std::process::Command::new("open")
+                .args(["-na", b, "--args", &app_arg, "--window-size=1180,820"])
+                .status()
+                .is_ok_and(|s| s.success());
+            if ok {
+                return;
+            }
+        }
+        let _ = std::process::Command::new("open").arg(url).status();
+    } else {
+        let _ = std::process::Command::new("xdg-open").arg(url).status();
+    }
+}
+
+fn reset(yes: bool) -> Result<()> {
+    let path = mimetic::db_path();
+    if !yes {
+        println!(
+            "This deletes {} (to-dos, proof, verdicts). Run again with --yes to do it. Stop the daemon first.",
+            path.display()
+        );
+        return Ok(());
+    }
+    for suffix in ["", "-wal", "-shm"] {
+        let p = std::path::PathBuf::from(format!("{}{suffix}", path.display()));
+        if p.exists() {
+            std::fs::remove_file(&p)?;
+        }
+    }
+    println!(
+        "Deleted {}. The next daemon start reads your recent threads again.",
+        path.display()
+    );
+    Ok(())
+}
+
+fn spawn_watcher(shared: Shared) -> Result<()> {
+    let roots = roots();
+    let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel::<(Harness, String)>();
+    let mut watchers = Vec::new();
+    for (root, harness) in roots {
+        if !root.exists() {
+            continue;
+        }
+        let tx = tx.clone();
+        let mut w = notify::recommended_watcher(move |res: notify::Result<notify::Event>| {
+            if let Ok(ev) = res
+                && matches!(
+                    ev.kind,
+                    notify::EventKind::Modify(_) | notify::EventKind::Create(_)
+                )
+            {
+                for p in ev.paths {
+                    if p.extension().is_some_and(|x| x == "jsonl") {
+                        let _ = tx.send((harness, p.to_string_lossy().to_string()));
+                    }
+                }
+            }
+        })?;
+        w.watch(&root, RecursiveMode::Recursive)?;
+        eprintln!("mimetic: watching {}", root.display());
+        watchers.push(w);
+    }
+    tokio::spawn(async move {
+        let _keep = watchers;
+        while let Some((h, p)) = rx.recv().await {
+            let mut e = shared.lock().await;
+            if let Err(err) = e.ingest_file(h, &p).await {
+                eprintln!("mimetic: {p}: {err:#}");
+            }
+        }
+    });
+    Ok(())
+}
+
+/// Never fails and never blocks the thread: if the daemon is down, the hook is a no-op.
+async fn hook(harness: &str) {
+    let mut input = String::new();
+    let _ = std::io::stdin().read_to_string(&mut input);
+    if let Ok(body) = serde_json::from_str::<Value>(&input) {
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .timeout(std::time::Duration::from_secs(3))
+            .build();
+        if let Ok(c) = client {
+            let _ = c
+                .post(format!(
+                    "http://127.0.0.1:{}/hook/{harness}",
+                    mimetic::port()
+                ))
+                .json(&body)
+                .send()
+                .await;
+        }
+    }
+    // Codex expects JSON on stdout from a Stop hook that exits 0. An empty object means "carry on".
+    if harness == "codex" {
+        println!("{{}}");
+    }
+}
+
+fn status(as_json: bool) -> Result<()> {
+    let path = mimetic::db_path();
+    if !path.exists() {
+        bail!(
+            "no ledger yet at {}. Start `mimetic daemon` and use Claude Code or Codex.",
+            path.display()
+        );
+    }
+    let threads = Ledger::open(&path)?.threads()?;
+    if as_json {
+        println!("{}", serde_json::to_string_pretty(&threads)?);
+    } else {
+        print_threads(&threads);
+    }
+    Ok(())
+}
+
+fn print_threads(threads: &[Thread]) {
+    if threads.is_empty() {
+        println!("No threads yet.");
+    }
+    for t in threads {
+        let done = t.todos.iter().filter(|x| x.status == "done").count();
+        println!(
+            "\n● {} · {} · {} · {} of {} done",
+            short(&t.id),
+            t.harness,
+            t.cwd.as_deref().unwrap_or("?"),
+            done,
+            t.todos.len()
+        );
+        println!("  state: {}", t.state);
+        for x in &t.todos {
+            let mark = match x.status.as_str() {
+                "done" => "✓",
+                "claimed" => "~",
+                _ => " ",
+            };
+            println!("  [{mark}] {}", x.text);
+            for e in &x.evidence {
+                println!(
+                    "        proof: {}  ({}:{})",
+                    e.note,
+                    file_name(&e.at.path),
+                    e.at.line
+                );
+            }
+        }
+        if let Some(v) = t.verdicts.last() {
+            println!("  last verdict: {} · {}", v.kind, v.detail);
+        }
+    }
+}
+
+async fn ingest(path: &str, harness: Option<String>, dry: bool, stop: bool) -> Result<()> {
+    let harness = match harness {
+        Some(h) => Harness::parse(&h)
+            .ok_or_else(|| anyhow::anyhow!("--harness must be claude or codex"))?,
+        None => transcript::detect(path)
+            .ok_or_else(|| anyhow::anyhow!("can't tell the harness; pass --harness"))?,
+    };
+    let ledger = if dry {
+        Ledger::memory()?
+    } else {
+        Ledger::open(&mimetic::db_path())?
+    };
+    let mut e = Engine::new(ledger, Extractor::from_env(), Judge::from_env());
+    let n = e.ingest_file(harness, path).await?;
+    eprintln!(
+        "mimetic: {n} events · to-dos by {} · triage by {}",
+        e.extractor.name(),
+        e.judge.name()
+    );
+    eprintln!(
+        "mimetic: forgot {} · held briefly {} · kept {}",
+        e.stats.dropped, e.stats.attended, e.stats.kept
+    );
+    if stop {
+        let ids: Vec<String> = e.ledger.threads()?.into_iter().map(|t| t.id).collect();
+        for id in ids {
+            match e.on_stop(&id)? {
+                Some(n) => println!("\nWould say as you in {}: \"{}\"", short(&id), n.draft),
+                None => println!("\n{}: nothing to say, all done or no to-dos.", short(&id)),
+            }
+        }
+    }
+    print_threads(&e.ledger.threads()?);
+    Ok(())
+}
+
+fn install(apply: bool) -> Result<()> {
+    let home = dirs::home_dir().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
+    let exe = std::env::current_exe()?.to_string_lossy().to_string();
+    for p in hooks::plan(&home, &exe)? {
+        if p.before == p.after {
+            println!("{}: already set up", p.path.display());
+            continue;
+        }
+        if apply {
+            hooks::apply(&p)?;
+            println!("{}: updated (backup saved as .json.bak)", p.path.display());
+        } else {
+            println!(
+                "Would write {}:\n{}\n",
+                p.path.display(),
+                serde_json::to_string_pretty(&p.after)?
+            );
+        }
+    }
+    if !apply {
+        println!(
+            "Dry run. Re-run with --apply to write these. Codex will ask you to trust the new hook in /hooks."
+        );
+    }
+    Ok(())
+}
+
+fn short(id: &str) -> String {
+    id.chars().take(8).collect()
+}
+
+fn file_name(p: &str) -> String {
+    std::path::Path::new(p)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_default()
+}

@@ -1,0 +1,462 @@
+//! The ledger: the only long-term memory Mimetic keeps. Goals (prompts), to-dos, decisions and
+//! evidence pointers. Every model call is rebuilt from here, so the watcher never needs compaction.
+
+use crate::model::Pointer;
+use anyhow::Result;
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::Serialize;
+use std::path::Path;
+
+pub struct Ledger {
+    pub db: Connection,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct Todo {
+    pub id: i64,
+    pub thread_id: String,
+    pub text: String,
+    /// open | claimed | done | dropped
+    pub status: String,
+    pub evidence: Vec<Evidence>,
+}
+
+#[derive(Debug, Clone, Serialize, serde::Deserialize, PartialEq)]
+pub struct Evidence {
+    pub note: String,
+    pub at: Pointer,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Thread {
+    pub id: String,
+    pub title: Option<String>,
+    /// "you" when you started it, "agent" when another agent handed it the work
+    pub origin: String,
+    pub harness: String,
+    pub cwd: Option<String>,
+    pub transcript: Option<String>,
+    pub state: String,
+    pub last_event_at: Option<String>,
+    pub todos: Vec<Todo>,
+    pub verdicts: Vec<Verdict>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Verdict {
+    pub at: String,
+    pub kind: String,
+    pub detail: String,
+}
+
+impl Ledger {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        Self::init(Connection::open(path)?)
+    }
+    pub fn memory() -> Result<Self> {
+        Self::init(Connection::open_in_memory()?)
+    }
+    fn init(db: Connection) -> Result<Self> {
+        db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+             PRAGMA synchronous=NORMAL;
+             CREATE TABLE IF NOT EXISTS seen(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT, line INTEGER NOT NULL,
+               kind TEXT NOT NULL, text TEXT NOT NULL, verdict TEXT NOT NULL, todo INTEGER);
+             CREATE INDEX IF NOT EXISTS seen_thread ON seen(thread_id, id);
+             CREATE TABLE IF NOT EXISTS threads(id TEXT PRIMARY KEY, harness TEXT NOT NULL, cwd TEXT, transcript TEXT,
+               state TEXT NOT NULL DEFAULT 'working', last_event_at TEXT);
+             CREATE TABLE IF NOT EXISTS prompts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, text TEXT NOT NULL,
+               path TEXT NOT NULL, line INTEGER NOT NULL, UNIQUE(path, line));
+             CREATE TABLE IF NOT EXISTS todos(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, prompt_id INTEGER,
+               text TEXT NOT NULL, status TEXT NOT NULL DEFAULT 'open', evidence TEXT NOT NULL DEFAULT '[]');
+             CREATE TABLE IF NOT EXISTS offsets(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, lines INTEGER NOT NULL);
+             CREATE TABLE IF NOT EXISTS watched(thread_id TEXT PRIMARY KEY);
+             CREATE TABLE IF NOT EXISTS verdicts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT NOT NULL,
+               kind TEXT NOT NULL, detail TEXT NOT NULL);",
+        )?;
+        // added after the first spike; ignore "duplicate column" on databases that have them
+        for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
+            let _ = db.execute(&format!("ALTER TABLE threads ADD COLUMN {col}"), []);
+        }
+        // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
+        db.execute_batch(
+            "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');
+             DELETE FROM todos WHERE thread_id IN (SELECT id FROM threads WHERE origin='agent');",
+        )?;
+        Ok(Self { db })
+    }
+
+    /// Name the thread after the first message in it, once. `origin` is "you" or "agent".
+    pub fn set_title(&self, id: &str, title: &str, origin: &str) -> Result<()> {
+        if title.trim().is_empty() {
+            return Ok(());
+        }
+        self.db.execute(
+            "UPDATE threads SET title=?2, origin=?3 WHERE id=?1 AND title IS NULL",
+            params![id, title, origin],
+        )?;
+        Ok(())
+    }
+
+    pub fn upsert_thread(
+        &self,
+        id: &str,
+        harness: &str,
+        cwd: Option<&str>,
+        transcript: Option<&str>,
+        ts: Option<&str>,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO threads(id, harness, cwd, transcript, last_event_at) VALUES(?1,?2,?3,?4,?5)
+             ON CONFLICT(id) DO UPDATE SET cwd=COALESCE(?3,cwd), transcript=COALESCE(?4,transcript),
+               last_event_at=COALESCE(?5,last_event_at)",
+            params![id, harness, cwd, transcript, ts],
+        )?;
+        Ok(())
+    }
+
+    pub fn set_state(&self, id: &str, state: &str) -> Result<()> {
+        self.db.execute(
+            "UPDATE threads SET state=?2 WHERE id=?1",
+            params![id, state],
+        )?;
+        Ok(())
+    }
+
+    /// Returns the new prompt id, or None if this transcript line was already recorded.
+    pub fn add_prompt(&self, thread: &str, text: &str, at: &Pointer) -> Result<Option<i64>> {
+        let n = self.db.execute(
+            "INSERT OR IGNORE INTO prompts(thread_id, text, path, line) VALUES(?1,?2,?3,?4)",
+            params![thread, text, at.path, at.line as i64],
+        )?;
+        Ok(if n == 0 {
+            None
+        } else {
+            Some(self.db.last_insert_rowid())
+        })
+    }
+
+    /// Once per ledger: drop to-dos today's extractor wouldn't find in their prompt (pasted output,
+    /// story lines) and evidence today's rules wouldn't accept. `reextract` is false when to-dos
+    /// came from a model, whose picks a heuristic shouldn't second-guess.
+    pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
+        let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        if v >= 4 {
+            return Ok((0, 0));
+        }
+        let rows: Vec<(i64, Option<String>, String, String, String)> = {
+            let mut st = self.db.prepare(
+                "SELECT t.id, p.text, t.text, t.status, t.evidence FROM todos t LEFT JOIN prompts p ON p.id=t.prompt_id",
+            )?;
+            st.query_map([], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
+            })?
+            .collect::<Result<_, _>>()?
+        };
+        let (mut dropped, mut reopened) = (0, 0);
+        let tx = self.db.unchecked_transaction()?;
+        for (id, prompt, text, status, ev) in rows {
+            if reextract
+                && let Some(p) = prompt
+                && (crate::transcript::is_relayed(p.trim())
+                    || !crate::extract::heuristic(&p, &[])
+                        .iter()
+                        .any(|f| f.eq_ignore_ascii_case(&text)))
+            {
+                tx.execute("DELETE FROM todos WHERE id=?1", [id])?;
+                dropped += 1;
+                continue;
+            }
+            if v >= 2 || (status != "claimed" && status != "done") {
+                continue;
+            }
+            let list: Vec<Evidence> = serde_json::from_str(&ev).unwrap_or_default();
+            let kept: Vec<Evidence> = list
+                .into_iter()
+                .filter(|e| crate::triage::still_proof(&text, &e.note))
+                .collect();
+            let next = if kept.iter().any(|e| !e.note.starts_with("claimed: ")) {
+                "done"
+            } else if !kept.is_empty() {
+                "claimed"
+            } else {
+                "open"
+            };
+            if next != status {
+                reopened += 1;
+            }
+            tx.execute(
+                "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
+                params![id, next, serde_json::to_string(&kept)?],
+            )?;
+        }
+        if v >= 2 {
+            // versions 2 and 3 judged proof too loosely or too harshly. Threads you watch are judged again
+            // from their transcripts: clear their proof and their read position.
+            let watched: Vec<(String, Option<String>)> = {
+                let mut st = tx.prepare("SELECT w.thread_id, t.transcript FROM watched w LEFT JOIN threads t ON t.id=w.thread_id")?;
+                st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            for (id, path) in watched {
+                reopened += tx.execute("UPDATE todos SET status='open', evidence='[]' WHERE thread_id=?1 AND status!='open'", [&id])?;
+                tx.execute("DELETE FROM seen WHERE thread_id=?1", [&id])?;
+                if let Some(p) = path {
+                    let real = std::fs::canonicalize(&p)
+                        .map(|x| x.to_string_lossy().to_string())
+                        .unwrap_or(p.clone());
+                    tx.execute(
+                        "DELETE FROM offsets WHERE path=?1 OR path=?2",
+                        params![p, real],
+                    )?;
+                }
+            }
+        }
+        tx.execute_batch("PRAGMA user_version=4")?;
+        tx.commit()?;
+        Ok((dropped, reopened))
+    }
+
+    pub fn add_todo(&self, thread: &str, prompt_id: Option<i64>, text: &str) -> Result<i64> {
+        self.db.execute(
+            "INSERT INTO todos(thread_id, prompt_id, text) VALUES(?1,?2,?3)",
+            params![thread, prompt_id, text],
+        )?;
+        Ok(self.db.last_insert_rowid())
+    }
+
+    pub fn todos(&self, thread: &str) -> Result<Vec<Todo>> {
+        let mut st = self.db.prepare("SELECT id, thread_id, text, status, evidence FROM todos WHERE thread_id=?1 ORDER BY id")?;
+        let rows = st.query_map([thread], |r| {
+            let ev: String = r.get(4)?;
+            Ok(Todo {
+                id: r.get(0)?,
+                thread_id: r.get(1)?,
+                text: r.get(2)?,
+                status: r.get(3)?,
+                evidence: serde_json::from_str(&ev).unwrap_or_default(),
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn mark(&self, todo: i64, status: &str, ev: Option<Evidence>) -> Result<()> {
+        let cur: String =
+            self.db
+                .query_row("SELECT evidence FROM todos WHERE id=?1", [todo], |r| {
+                    r.get(0)
+                })?;
+        let mut list: Vec<Evidence> = serde_json::from_str(&cur).unwrap_or_default();
+        if let Some(e) = ev
+            && !list.contains(&e)
+        {
+            list.push(e);
+        }
+        self.db.execute(
+            "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
+            params![todo, status, serde_json::to_string(&list)?],
+        )?;
+        Ok(())
+    }
+
+    /// Replace a to-do's status and proof outright (the judge's call wins over the guesswork).
+    pub fn set_todo(&self, todo: i64, status: &str, ev: &[Evidence]) -> Result<()> {
+        self.db.execute(
+            "UPDATE todos SET status=?2, evidence=?3 WHERE id=?1",
+            params![todo, status, serde_json::to_string(ev)?],
+        )?;
+        Ok(())
+    }
+
+    pub fn transcript(&self, thread: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT transcript FROM threads WHERE id=?1",
+                [thread],
+                |r| r.get(0),
+            )
+            .ok()
+            .flatten())
+    }
+
+    pub fn verdict(&self, thread: &str, kind: &str, detail: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO verdicts(thread_id, at, kind, detail) VALUES(?1,?2,?3,?4)",
+            params![thread, chrono::Utc::now().to_rfc3339(), kind, detail],
+        )?;
+        Ok(())
+    }
+
+    pub fn offset(&self, path: &str) -> Result<(u64, u64)> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT bytes, lines FROM offsets WHERE path=?1",
+                [path],
+                |r| Ok((r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64)),
+            )
+            .optional()?
+            .unwrap_or((0, 0)))
+    }
+
+    pub fn set_offset(&self, path: &str, bytes: u64, lines: u64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO offsets(path, bytes, lines) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=?2, lines=?3",
+            params![path, bytes as i64, lines as i64],
+        )?;
+        Ok(())
+    }
+
+    pub fn threads(&self) -> Result<Vec<Thread>> {
+        let mut st = self.db.prepare(
+            "SELECT id, harness, cwd, transcript, state, last_event_at, title, origin FROM threads ORDER BY last_event_at DESC",
+        )?;
+        type Row = (
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+            Option<String>,
+            Option<String>,
+            String,
+        );
+        let base: Vec<Row> = st
+            .query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    r.get(1)?,
+                    r.get(2)?,
+                    r.get(3)?,
+                    r.get(4)?,
+                    r.get(5)?,
+                    r.get(6)?,
+                    r.get(7)?,
+                ))
+            })?
+            .collect::<Result<_, _>>()?;
+        base.into_iter()
+            .map(
+                |(id, harness, cwd, transcript, state, last, title, origin)| {
+                    let todos = self.todos(&id)?;
+                    let verdicts = self.verdicts(&id)?;
+                    Ok(Thread {
+                        id,
+                        title,
+                        origin,
+                        harness,
+                        cwd,
+                        transcript,
+                        state,
+                        last_event_at: last,
+                        todos,
+                        verdicts,
+                    })
+                },
+            )
+            .collect()
+    }
+
+    /// The threads you attached a drop to. Only these show on the dashboard.
+    pub fn set_watched(&self, ids: &[String]) -> Result<()> {
+        self.db.execute("DELETE FROM watched", [])?;
+        for id in ids {
+            self.db
+                .execute("INSERT OR IGNORE INTO watched(thread_id) VALUES(?1)", [id])?;
+        }
+        Ok(())
+    }
+
+    pub fn watched(&self) -> Result<std::collections::HashSet<String>> {
+        let mut st = self.db.prepare("SELECT thread_id FROM watched")?;
+        let rows = st.query_map([], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// Everything the user typed in a thread, oldest first.
+    pub fn prompts(&self, thread: &str) -> Result<Vec<String>> {
+        let mut st = self
+            .db
+            .prepare("SELECT text FROM prompts WHERE thread_id=?1 ORDER BY id")?;
+        let rows = st.query_map([thread], |r| r.get(0))?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// The "What Mimetic saw" window, kept so a restart doesn't empty it. Capped per thread.
+    #[allow(clippy::too_many_arguments)]
+    pub fn add_seen(
+        &self,
+        thread: &str,
+        at: Option<&str>,
+        line: u64,
+        kind: &str,
+        text: &str,
+        verdict: &str,
+        todo: Option<i64>,
+        cap: usize,
+    ) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO seen(thread_id, at, line, kind, text, verdict, todo) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![thread, at, line as i64, kind, text, verdict, todo],
+        )?;
+        let id = self.db.last_insert_rowid();
+        // trim now and then, not on every insert
+        if id % 50 == 0 {
+            self.db.execute(
+                "DELETE FROM seen WHERE thread_id=?1 AND id <= (SELECT id FROM seen WHERE thread_id=?1 ORDER BY id DESC LIMIT 1 OFFSET ?2)",
+                params![thread, cap as i64],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// (thread, at, line, kind, text, verdict, todo), oldest first.
+    #[allow(clippy::type_complexity)]
+    pub fn seen(
+        &self,
+    ) -> Result<
+        Vec<(
+            String,
+            Option<String>,
+            u64,
+            String,
+            String,
+            String,
+            Option<i64>,
+        )>,
+    > {
+        let mut st = self.db.prepare(
+            "SELECT thread_id, at, line, kind, text, verdict, todo FROM seen ORDER BY id",
+        )?;
+        let rows = st.query_map([], |r| {
+            Ok((
+                r.get(0)?,
+                r.get(1)?,
+                r.get::<_, i64>(2)? as u64,
+                r.get(3)?,
+                r.get(4)?,
+                r.get(5)?,
+                r.get(6)?,
+            ))
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    pub fn verdicts(&self, thread: &str) -> Result<Vec<Verdict>> {
+        let mut st = self
+            .db
+            .prepare("SELECT at, kind, detail FROM verdicts WHERE thread_id=?1 ORDER BY id")?;
+        let rows = st.query_map([thread], |r| {
+            Ok(Verdict {
+                at: r.get(0)?,
+                kind: r.get(1)?,
+                detail: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<Result<_, _>>()?)
+    }
+}
