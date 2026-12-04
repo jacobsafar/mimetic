@@ -196,7 +196,7 @@ function todoHTML(t,x){
   const ev=x.evidence.filter(e=>!e.note.startsWith("you: ")).map(e=>`<div><b>${e.note.startsWith("claimed:")?"Agent said":"Proof"}</b><span>${esc(e.note.replace(/^claimed:\s*/,""))} <span style="color:#6b737c">· ${esc(fname(e.at.path))}, line ${e.at.line}</span></span></div>`).join("");
   const why=you?(done?"You marked this done.":"You marked this not done. Mimetic leaves it open until you change it.")
     :done?"Checked off because Mimetic saw proof."
-    :"Not done yet. Mimetic checks this off only when it sees proof, like a passing test or a PR, never just because the agent says so.";
+    :"Not done yet. Mimetic checks this off only when it sees the work itself (the change, or the run you asked for), never just because the agent says so.";
   const body=`<p class="sum">${why}</p>${ev}<button class="mark" data-todo="${x.id}" data-done="${done?0:1}">${done?"Mark not done":"Mark done"}</button>`;
   return `<li class="${x.status}"><details data-k="${esc(k)}"${openSet.has(k)?" open":""}><summary><i class="box">${done?"✓":""}</i><span>${esc(x.text)}</span><em>${label}</em></summary><div class="evi">${body}</div></details></li>`;
 }

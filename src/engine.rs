@@ -797,7 +797,8 @@ Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a mater
 const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
 Below are the person's to-dos from one chat, then what happened lately (L<line> = line in the transcript). \
 Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
-- done: a successful command result (a passing build, test run, install, deploy, merged PR) shows this exact to-do is done. Cite that result's line.
+Your job is whether what the person asked for got done, not whether it shipped: never expect a PR, merge, deploy or cleanup the to-do doesn't ask for.
+- done: a result below shows this exact to-do happened: the change that does it (a file written or edited for exactly this, with nothing later saying it broke), or a successful run when the to-do is to run, build, test or install something (or a PR or deploy, only when it asks for one). Cite that result's line.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
 - open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done earlier: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
