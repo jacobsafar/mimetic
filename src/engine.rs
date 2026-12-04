@@ -42,6 +42,34 @@ const REPLY_CAP: usize = 12;
 
 pub const SEEN_CAP: usize = 300;
 
+/// Marks a chat Jev has read from the start.
+const JEV_READ: &str = "jev_read";
+
+/// How many questions go to Jev at once when reading a stretch of a chat (it allows ~80 a second).
+const JEV_AT_ONCE: usize = 24;
+
+async fn ask_jev(
+    judge: &Judge,
+    i: usize,
+    ev: Event,
+    ctx: String,
+    todos: Vec<crate::ledger::Todo>,
+) -> (usize, crate::triage::Judgement) {
+    (i, judge.judge(&ev, &ctx, &todos, true).await)
+}
+
+/// Events the judge is asked about: what the agent said and what its tools returned.
+fn judged(ev: &Event) -> bool {
+    matches!(
+        ev.kind,
+        EventKind::AssistantMessage { .. }
+            | EventKind::ToolResult { .. }
+            | EventKind::SubagentStart { .. }
+            | EventKind::SubagentStop { .. }
+            | EventKind::Compact
+    )
+}
+
 /// The part of your message around a to-do: what led up to it and a little after.
 fn around(msg: &str, todo: &str) -> String {
     let lower = msg.to_lowercase();
@@ -175,23 +203,101 @@ impl Engine {
         let events = transcript::parse(harness, path, &chunk, lines + 1);
         let n = events.len();
         let judge_dir = crate::judge_cli::workdir();
-        for ev in &events {
-            // the judge's own sessions are not chats to watch
-            if ev
-                .cwd
-                .as_deref()
-                .is_some_and(|c| std::path::Path::new(c).starts_with(&judge_dir))
-            {
-                continue;
+        // the judge's own sessions are not chats to watch
+        let events: Vec<&Event> = events
+            .iter()
+            .filter(|ev| {
+                !ev.cwd
+                    .as_deref()
+                    .is_some_and(|c| std::path::Path::new(c).starts_with(&judge_dir))
+            })
+            .collect();
+        let mut pre: HashMap<usize, crate::triage::Judgement> = HashMap::new();
+        let mut asked_until = 0;
+        for (i, ev) in events.iter().enumerate() {
+            // Jev answers a stretch of events at once (up to the next message, when the to-dos
+            // can change), so a long chat takes minutes, not hours
+            if matches!(self.judge, Judge::Jev(_)) && i >= asked_until && judged(ev) {
+                let (answers, end) = self.prejudge(&events[i..], i).await?;
+                pre.extend(answers);
+                asked_until = end;
             }
-            self.process(ev, Some(path)).await?;
+            self.process_judged(ev, Some(path), pre.remove(&i)).await?;
         }
         self.ledger
             .set_offset(path, bytes + end as u64 + 1, lines + n_lines)?;
         Ok(n)
     }
 
+    /// Ask Jev about each event in `events` up to the next message, many at once. Keys are
+    /// positions counted from `start`; the second value is where the stretch ends. Only chats
+    /// you attached a drop to are sent.
+    async fn prejudge(
+        &mut self,
+        events: &[&Event],
+        start: usize,
+    ) -> Result<(HashMap<usize, crate::triage::Judgement>, usize)> {
+        let mut end = start + events.len();
+        let watched = self.watched_all();
+        let mut calls = self.last_call.clone();
+        let mut todos: HashMap<String, Vec<crate::ledger::Todo>> = HashMap::new();
+        let mut asks = Vec::new();
+        for (k, ev) in events.iter().enumerate() {
+            match &ev.kind {
+                EventKind::UserPrompt { .. } | EventKind::Relayed { .. } if k > 0 => {
+                    end = start + k;
+                    break;
+                }
+                EventKind::ToolCall { name, input } => {
+                    calls.insert(
+                        ev.session_id.clone(),
+                        format!("{name} {}", crate::model::clip(input, 300)),
+                    );
+                }
+                _ if judged(ev) && watched.contains(&ev.session_id) => {
+                    let ctx = match ev.kind {
+                        EventKind::ToolResult { .. } => {
+                            calls.get(&ev.session_id).cloned().unwrap_or_default()
+                        }
+                        _ => String::new(),
+                    };
+                    if !todos.contains_key(&ev.session_id) {
+                        let list: Vec<_> = self
+                            .ledger
+                            .todos(&ev.session_id)?
+                            .into_iter()
+                            .filter(|t| !t.by_you())
+                            .collect();
+                        todos.insert(ev.session_id.clone(), list);
+                    }
+                    asks.push((start + k, *ev, ctx));
+                }
+                _ => {}
+            }
+        }
+        let mut out = HashMap::new();
+        for chunk in asks.chunks(JEV_AT_ONCE) {
+            let mut calls = Vec::new();
+            for (i, ev, ctx) in chunk {
+                let list = todos[&ev.session_id].clone();
+                calls.push(ask_jev(&self.judge, *i, (*ev).clone(), ctx.clone(), list));
+            }
+            out.extend(futures::future::join_all(calls).await);
+        }
+        Ok((out, end))
+    }
+
     pub async fn process(&mut self, ev: &Event, transcript: Option<&str>) -> Result<()> {
+        self.process_judged(ev, transcript, None).await
+    }
+
+    /// `pre` is Jev's answer when it was asked ahead of time (see `prejudge`).
+    async fn process_judged(
+        &mut self,
+        ev: &Event,
+        transcript: Option<&str>,
+        pre: Option<crate::triage::Judgement>,
+    ) -> Result<()> {
         self.stats.events += 1;
         let tid = ev.session_id.clone();
         self.ledger.upsert_thread(
@@ -241,7 +347,14 @@ impl Engine {
                     .into_iter()
                     .filter(|t| !t.by_you())
                     .collect();
-                let j = self.judge.judge(ev, &ctx, &todos).await;
+                let j = match pre {
+                    Some(j) => j,
+                    None => {
+                        let remote = matches!(self.judge, Judge::Jev(_))
+                            && self.watched_all().contains(&tid);
+                        self.judge.judge(ev, &ctx, &todos, remote).await
+                    }
+                };
                 let mut verdict = match j.keep {
                     Keep::Drop => {
                         self.stats.dropped += 1;
@@ -264,7 +377,23 @@ impl Engine {
                 if matches!(ev.kind, EventKind::ToolResult { is_error: true, .. }) {
                     verdict = "failed";
                 }
-                if let (Some(id), true) = (j.todo, j.proof >= 0.5) {
+                let answered =
+                    matches!(ev.kind, EventKind::AssistantMessage { .. }) && j.answer >= 0.8;
+                if let (Some(id), true) = (j.todo, answered) {
+                    // you asked for words (ideas, names, an answer) and this reply gives them
+                    self.ledger.mark(
+                        id,
+                        "done",
+                        Some(Evidence {
+                            note: format!(
+                                "answered: {}",
+                                crate::model::clip(ev.text().trim(), 160)
+                            ),
+                            at: ev.at.clone(),
+                        }),
+                    )?;
+                    verdict = "proof";
+                } else if let (Some(id), true) = (j.todo, j.proof >= 0.5) {
                     let is_result = matches!(
                         ev.kind,
                         EventKind::ToolResult {
@@ -444,7 +573,7 @@ impl Engine {
     /// Sub-agents of your chats whose brief was read before briefs became to-dos (or before the
     /// chat was watched) get their transcript read again once, so what they were asked shows up.
     pub async fn catch_up(&mut self) -> Result<usize> {
-        let mut n = 0;
+        let mut n = self.jev_catch_up().await?;
         for id in self.watched_all() {
             if self.parent_of(&id).is_none() || !self.reread.insert(id.clone()) {
                 continue;
@@ -463,6 +592,39 @@ impl Engine {
             if self.ingest_file(h, &path).await.is_ok() {
                 n += 1;
             }
+        }
+        Ok(n)
+    }
+
+    /// With Jev on, each chat you watch (and its sub-agents) is read once more from the start so
+    /// Jev sees everything that happened before, not only what comes next.
+    async fn jev_catch_up(&mut self) -> Result<usize> {
+        if !matches!(self.judge, Judge::Jev(_)) {
+            return Ok(0);
+        }
+        let mut n = 0;
+        for id in self.watched_all() {
+            if self
+                .ledger
+                .verdicts(&id)?
+                .iter()
+                .any(|v| v.kind == JEV_READ)
+            {
+                continue;
+            }
+            let Some(t) = self.ledger.threads()?.into_iter().find(|t| t.id == id) else {
+                continue;
+            };
+            let (Some(path), Some(h)) = (t.transcript, Harness::parse(&t.harness)) else {
+                continue;
+            };
+            self.ledger.reread(&id, &path)?;
+            self.seen.remove(&id);
+            self.reread.insert(id.clone());
+            let events = self.ingest_file(h, &path).await?;
+            self.ledger
+                .verdict(&id, JEV_READ, &format!("jev read {events} events"))?;
+            n += 1;
         }
         Ok(n)
     }
@@ -767,6 +929,17 @@ impl Engine {
                     "claimed"
                 }
                 "done" | "answered" | "claimed" => "open",
+                // proof from a line the judge wasn't shown (Jev saw it as it happened) stands unless
+                // the judge cites something against it
+                "open"
+                    if cited.is_none()
+                        && t.status == "done"
+                        && t.evidence
+                            .iter()
+                            .any(|e| e.at.line > 0 && !lines.contains_key(&e.at.line)) =>
+                {
+                    "done"
+                }
                 "open" => "open",
                 _ => continue,
             };

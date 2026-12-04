@@ -22,6 +22,9 @@ pub struct Judgement {
     pub todo: Option<i64>,
     /// Probability the event proves that to-do is done.
     pub proof: f64,
+    /// Probability the event is the agent's reply handing over what the to-do asks for in words
+    /// (ideas, names, an answer).
+    pub answer: f64,
     pub keep: Keep,
 }
 
@@ -42,14 +45,22 @@ impl Judge {
             .ok()
             .filter(|k| !k.is_empty())
         {
-            Some(key) => Judge::Jev(Jev {
-                http: reqwest::Client::new(),
-                key,
-                url: std::env::var("TYPESAFE_URL")
+            Some(key) => Judge::jev(
+                &key,
+                &std::env::var("TYPESAFE_URL")
                     .unwrap_or_else(|_| "https://api.typesafe.ai/v1/systemone".into()),
-            }),
+            ),
             None => Judge::Heuristic,
         }
+    }
+
+    /// Jev at `url` (TypeSafe's System One endpoint, or a stand-in server in tests).
+    pub fn jev(key: &str, url: &str) -> Self {
+        Judge::Jev(Jev {
+            http: reqwest::Client::new(),
+            key: key.to_string(),
+            url: url.to_string(),
+        })
     }
     pub fn name(&self) -> &'static str {
         match self {
@@ -58,7 +69,9 @@ impl Judge {
         }
     }
     /// `ctx` is the tool call a result answers, so "6 passed" can be tied to "pnpm test webhook".
-    pub async fn judge(&self, ev: &Event, ctx: &str, todos: &[Todo]) -> Judgement {
+    /// `remote` is false for chats you haven't attached a drop to: their events never leave the
+    /// Mac, and the stand-in answers.
+    pub async fn judge(&self, ev: &Event, ctx: &str, todos: &[Todo], remote: bool) -> Judgement {
         let open: Vec<&Todo> = todos
             .iter()
             .filter(|t| t.status != "done" && t.status != "dropped")
@@ -67,11 +80,13 @@ impl Judge {
             return Judgement {
                 todo: None,
                 proof: 0.0,
+                answer: 0.0,
                 keep: Keep::Drop,
             };
         }
         match self {
             Judge::Heuristic => heuristic(ev, ctx, &open),
+            Judge::Jev(_) if !remote => heuristic(ev, ctx, &open),
             Judge::Jev(j) => match j.judge(ev, ctx, &candidates(ev, ctx, &open, 6)).await {
                 Ok(v) => v,
                 Err(e) => {
@@ -87,7 +102,7 @@ impl Jev {
     async fn judge(&self, ev: &Event, ctx: &str, open: &[&Todo]) -> Result<Judgement> {
         let mut todo_criteria = Map::new();
         for t in open {
-            todo_criteria.insert(format!("todo_{}", t.id), Value::String(t.text.clone()));
+            todo_criteria.insert(format!("todo_{}", t.id), Value::String(said(t).into()));
         }
         todo_criteria.insert(
             "none".into(),
@@ -99,12 +114,14 @@ impl Jev {
                 "event_kind": kind_name(&ev.kind),
                 "event": ev.text(),
                 "answers_tool_call": ctx,
-                "open_todos": open.iter().map(|t| json!({"id": format!("todo_{}", t.id), "text": t.text, "status": t.status})).collect::<Vec<_>>()
+                "open_todos": open.iter().map(|t| json!({"id": format!("todo_{}", t.id), "text": said(t), "status": t.status})).collect::<Vec<_>>()
             },
             "questions": {
                 "relevant": {"type": "choice", "instructions": "Which open to-do is this event from an AI coding thread about?", "criteria": todo_criteria},
                 "proof": {"type": "noul", "instructions": "Does this event show concrete proof that the to-do it is about is complete, such as a passing test run, a diff, or a PR link? An agent only saying it is done is not proof.",
                           "criteria": {"true": "Concrete proof the to-do is complete.", "false": "No concrete proof, or only a claim."}},
+                "answer": {"type": "noul", "instructions": "The person may have asked for something handed over in words: ideas, names, options, an answer, an explanation or a plan. Is this event the agent's reply that gives exactly that?",
+                           "criteria": {"true": "The reply itself gives what the to-do asks for.", "false": "Not a reply, the to-do asks for work rather than words, or the reply only says the work is done."}},
                 "keep": {"type": "choice", "instructions": "Should an overwatcher with a tiny memory keep this event?",
                          "criteria": {"drop": "Routine noise that can be forgotten now.", "attend": "Might matter in the next few minutes, such as a failure that may be retried.", "evidence": "Proof of a to-do or a decision worth keeping."}}
             }
@@ -139,12 +156,22 @@ impl Jev {
             Some("attend") => Keep::Attend,
             _ => Keep::Drop,
         };
+        let answer = a
+            .pointer("/answer/noul")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0);
         Ok(Judgement {
             todo,
             proof: if todo.is_some() { proof } else { 0.0 },
+            answer: if todo.is_some() { answer } else { 0.0 },
             keep,
         })
     }
+}
+
+/// A to-do as Jev reads it: said plainly when Claude has, else your words.
+fn said(t: &Todo) -> &str {
+    t.plain.as_deref().unwrap_or(&t.text)
 }
 
 pub fn kind_name(k: &EventKind) -> &'static str {
@@ -486,6 +513,7 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
     Judgement {
         todo,
         proof: if todo.is_some() { proof } else { 0.0 },
+        answer: 0.0,
         keep,
     }
 }

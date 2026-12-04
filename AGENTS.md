@@ -11,8 +11,9 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
 
 1. **Read-only.** Mimetic never types into a chat, never adds to an agent's context, and never
    writes another app's data. T3 Code's database is opened with `mode=ro`. Keep it that way.
-2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge, and
-   then only through their own Claude Code or Codex CLI. No telemetry. No keys or tokens handled
+2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge
+   (then only through their own Claude Code or Codex CLI) or adds a TypeSafe key for Jev (then
+   only the chats they attached a drop to). No telemetry. No keys or tokens handled
    by Mimetic for sign-in; API keys, if any, live in the Keychain.
 3. **What you asked for, with proof.** Mimetic makes sure what the person asked for gets done;
    it isn't in charge of shipping. "Done" needs the agent's own work to show it: the change that
