@@ -19,6 +19,49 @@ pub struct Todo {
     /// open | claimed | done | dropped
     pub status: String,
     pub evidence: Vec<Evidence>,
+    /// the line of your message it came from, when that says more than the to-do itself
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub context: Option<String>,
+}
+
+/// The words around a to-do in the message it came from: its own line (and, for a bullet, the line
+/// that introduces the list), when they say more than the to-do does.
+pub fn context_of(prompt: &str, todo: &str) -> Option<String> {
+    let key: Vec<String> = todo
+        .split_whitespace()
+        .take(3)
+        .map(|w| w.to_lowercase())
+        .collect();
+    if key.is_empty() {
+        return None;
+    }
+    let key = key.join(" ");
+    let lines: Vec<&str> = prompt.lines().map(str::trim).collect();
+    let i = lines.iter().position(|l| l.to_lowercase().contains(&key))?;
+    let bullet = |l: &str| {
+        l.starts_with(['-', '*', '•'])
+            || l.split_once(['.', ')']).is_some_and(|(n, _)| {
+                !n.is_empty() && n.len() <= 2 && n.chars().all(|c| c.is_ascii_digit())
+            })
+    };
+    let mut ctx = lines[i].to_string();
+    if bullet(lines[i])
+        && let Some(head) = lines[..i]
+            .iter()
+            .rev()
+            .find(|l| !l.is_empty() && !bullet(l))
+    {
+        ctx = format!("{head} {ctx}");
+    }
+    let ctx = ctx.split_whitespace().collect::<Vec<_>>().join(" ");
+    if ctx.chars().count() < todo.chars().count() + 12 {
+        return None;
+    }
+    let mut out: String = ctx.chars().take(240).collect();
+    if ctx.chars().count() > 240 {
+        out.push('…');
+    }
+    Some(out)
 }
 
 impl Todo {
@@ -270,13 +313,19 @@ impl Ledger {
     }
 
     pub fn todos(&self, thread: &str) -> Result<Vec<Todo>> {
-        let mut st = self.db.prepare("SELECT id, thread_id, text, status, evidence FROM todos WHERE thread_id=?1 ORDER BY id")?;
+        let mut st = self.db.prepare(
+            "SELECT t.id, t.thread_id, t.text, t.status, t.evidence, p.text FROM todos t \
+             LEFT JOIN prompts p ON p.id=t.prompt_id WHERE t.thread_id=?1 ORDER BY t.id",
+        )?;
         let rows = st.query_map([thread], |r| {
             let ev: String = r.get(4)?;
+            let text: String = r.get(2)?;
+            let prompt: Option<String> = r.get(5)?;
             Ok(Todo {
                 id: r.get(0)?,
                 thread_id: r.get(1)?,
-                text: r.get(2)?,
+                context: prompt.and_then(|p| context_of(&p, &text)),
+                text,
                 status: r.get(3)?,
                 evidence: serde_json::from_str(&ev).unwrap_or_default(),
             })

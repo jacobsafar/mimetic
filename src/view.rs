@@ -99,11 +99,11 @@ fn view(
     last: Option<DateTime<Utc>>,
     now: DateTime<Utc>,
 ) -> ThreadView {
-    let open: Vec<String> = t
+    let open: Vec<Todo> = t
         .todos
         .iter()
         .filter(|x| x.status != "done" && x.status != "dropped")
-        .map(|x| x.text.clone())
+        .cloned()
         .collect();
     let done = t.todos.iter().filter(|x| x.status == "done").count();
     let idle = last.map(|l| (now - l).num_seconds()).unwrap_or(i64::MAX);

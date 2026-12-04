@@ -52,11 +52,18 @@ async fn claude_thread_gets_todos_proof_and_a_nudge() {
         nudge.remaining
     );
     assert!(
-        nudge.draft.contains("more. can you finish those?"),
+        nudge
+            .draft
+            .contains("more from my messages\nif not, can you finish them?"),
         "names at most three: {}",
         nudge.draft
     );
-    assert!(nudge.draft.starts_with("nice."));
+    // a question, not a verdict: Mimetic may have missed the proof
+    assert!(
+        nudge.draft.starts_with("did these get done?\n- "),
+        "{}",
+        nudge.draft
+    );
 }
 
 #[tokio::test]
@@ -812,4 +819,37 @@ async fn the_change_that_does_the_ask_counts_as_done() {
     let answer = r#"[{"id":1,"status":"done","line":120,"why":"launch screen edited to say it"}]"#;
     e.apply_review("t", &ids, answer, "claude").unwrap();
     assert_eq!(e.ledger.todos("t").unwrap()[0].status, "done");
+}
+
+#[test]
+fn each_item_in_the_draft_carries_what_you_said_around_it() {
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let e = engine();
+    let p = e
+        .ledger
+        .add_prompt(
+            "t",
+            "the splash looks great.\nadd the welcome line on the launch screen as well, under the logo in the cursive font\nDraw these:\n- Iron Hook",
+            &at,
+        )
+        .unwrap();
+    e.ledger
+        .add_todo("t", p, "Add the welcome line on the launch screen as well")
+        .unwrap();
+    e.ledger.add_todo("t", p, "Iron Hook").unwrap();
+    let todos = e.ledger.todos("t").unwrap();
+    assert_eq!(
+        todos[0].context.as_deref(),
+        Some(
+            "add the welcome line on the launch screen as well, under the logo in the cursive font"
+        )
+    );
+    assert_eq!(todos[1].context.as_deref(), Some("Draw these: - Iron Hook"));
+    let d = mimetic::engine::draft_for(&todos);
+    assert!(d.starts_with("did these get done?\n"), "{d}");
+    assert!(d.contains("(I said: \"add the welcome line"), "{d}");
+    assert!(d.ends_with("if not, can you finish them?"), "{d}");
 }

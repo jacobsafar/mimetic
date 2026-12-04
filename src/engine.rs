@@ -283,18 +283,19 @@ impl Engine {
         if todos.is_empty() {
             return Ok(None);
         }
-        let remaining: Vec<String> = todos
+        let open: Vec<crate::ledger::Todo> = todos
             .iter()
             .filter(|t| t.status != "done" && t.status != "dropped")
-            .map(|t| t.text.clone())
+            .cloned()
             .collect();
+        let remaining: Vec<String> = open.iter().map(|t| t.text.clone()).collect();
         if remaining.is_empty() {
             self.ledger.set_state(thread, "done")?;
             self.ledger
                 .verdict(thread, "all_done", "Every to-do has proof.")?;
             return Ok(None);
         }
-        let draft = draft_for(&remaining);
+        let draft = draft_for(&open);
         self.ledger.set_state(thread, "would_nudge")?;
         // say it once; the same nudge again with nothing changed is noise
         let last = self
@@ -667,33 +668,37 @@ impl Engine {
 
 /// What Mimetic would say as you about the open to-dos. Names at most three, so it reads like a
 /// person and not a checklist dump.
-pub fn draft_for(remaining: &[String]) -> String {
+pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
     // lead with the most specific asks; they're the ones the agent can act on
     let mut remaining = remaining.to_vec();
-    remaining.sort_by_key(|t| std::cmp::Reverse(crate::triage::words(t).len().min(4)));
-    let list = remaining
-        .iter()
-        .take(3)
-        .map(|t| lower_first(t))
-        .collect::<Vec<_>>();
+    remaining.sort_by_key(|t| std::cmp::Reverse(crate::triage::words(&t.text).len().min(4)));
+    // each item with what I said around it, so the agent knows exactly which ask it is
+    let item = |t: &crate::ledger::Todo| match &t.context {
+        Some(c) => format!("{} (I said: \"{c}\")", lower_first(&t.text)),
+        None => lower_first(&t.text),
+    };
     let more = remaining.len().saturating_sub(3);
-    match (list.len(), more) {
-        (0, _) => String::new(),
-        (1, _) => format!(
-            "nice. one thing from my first message isn't done yet: {}. can you finish it?",
-            list[0]
+    // asked, not told: Mimetic may have missed the proof
+    match remaining.len() {
+        0 => String::new(),
+        1 => format!(
+            "did this get done? {}\nif not, can you finish it?",
+            item(&remaining[0])
         ),
-        (n, 0) => format!(
-            "nice. {} things from my first message aren't done yet: {}. can you finish those?",
-            count_word(n),
-            join_and(&list)
-        ),
-        (_, m) => format!(
-            "nice. {} things from my messages aren't done yet, starting with {}, and {} more. can you finish those?",
-            count_word(remaining.len()),
-            list.join(", "),
-            count_word(m)
-        ),
+        _ => {
+            let mut s = String::from("did these get done?\n");
+            for t in remaining.iter().take(3) {
+                s.push_str(&format!("- {}\n", item(t)));
+            }
+            if more > 0 {
+                s.push_str(&format!(
+                    "- and {} more from my messages\n",
+                    count_word(more)
+                ));
+            }
+            s.push_str("if not, can you finish them?");
+            s
+        }
     }
 }
 
@@ -737,15 +742,6 @@ fn lower_first(s: &str) -> String {
         }
         Some(f) => f.to_string() + c.as_str(),
         None => String::new(),
-    }
-}
-
-fn join_and(v: &[String]) -> String {
-    match v.len() {
-        0 => String::new(),
-        1 => v[0].clone(),
-        2 => format!("{}, and {}", v[0], v[1]),
-        _ => format!("{}, and {}", v[..v.len() - 1].join(", "), v[v.len() - 1]),
     }
 }
 
