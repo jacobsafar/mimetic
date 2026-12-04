@@ -1248,6 +1248,9 @@ async fn when_the_agent_stops_to_ask_mimetic_answers_for_you() {
     // you change it: it goes to the agent, as you, the next time it stops
     let line = e.change_decision("ask", &d.at, 0).unwrap();
     assert!(line.contains("Keep it in memory"), "{line}");
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    let d = &s.threads[0].decisions[0];
+    assert!(d.choice == 0 && d.changed, "{d:?}");
     let path = asking_chat(dir.path(), "Done: the menu is cached in SQLite.");
     let n = e
         .on_hook(Harness::Claude, &stop_in(&path))

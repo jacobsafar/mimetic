@@ -44,6 +44,7 @@ struct ThreadInfo: Decodable {
 struct Decision: Decodable {
     let question: String; let options: [String]; let choice: Int
     let confidence: Double; let flagged: Bool; let sent: Bool; let at: String
+    let changed: Bool?
 }
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
@@ -1427,7 +1428,7 @@ struct Card: View {
                 }
                 .buttonStyle(.plain)
             }
-            Text(changed[d.at] != nil ? "Changed. Mimetic tells the agent, as you, the next time it stops."
+            Text(changed[d.at] != nil || d.changed == true ? "Changed. Mimetic tells the agent, as you, the next time it stops."
                  : d.flagged ? "Jev wasn't sure, so this is the agent's own pick (or the easiest to undo)."
                  : "Jev picked this (\(Int(d.confidence * 100))% sure).\(d.sent ? "" : " Not sent: sending is off for this chat.")")
                 .font(.caption2).foregroundColor(d.flagged && changed[d.at] == nil ? .orange : .secondary)

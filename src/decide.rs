@@ -29,6 +29,9 @@ pub struct Decision {
     /// when it was decided; names it when you change it
     #[serde(default)]
     pub at: String,
+    /// you picked another option
+    #[serde(default)]
+    pub changed: bool,
 }
 
 /// Jev's pick counts only when it's at least this sure.

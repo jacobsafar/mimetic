@@ -90,6 +90,9 @@ button.ag:hover b{text-decoration:underline;text-underline-offset:3px}
 .lk2:hover{text-decoration:underline;text-underline-offset:3px}
 .empty{position:absolute;left:28px;top:26px;right:28px;color:#8b939c;font-size:13.5px}
 @media(max-width:860px){.app{grid-template-columns:minmax(0,1fr);height:auto}.stage{min-height:420px}.panel{border-left:0;border-top:1px solid #23262b}}
+.pick{display:flex;gap:8px;align-items:flex-start;width:100%;text-align:left;border:0;background:none;padding:3px 0;cursor:pointer;color:#c9ced4;font:inherit;font-size:13px}
+.pick i{flex:none;width:14px;height:14px;margin-top:2px;border-radius:50%;border:1.5px solid #5b636c;box-sizing:border-box}
+.pick.on{color:#fff;font-weight:600}.pick.on i{border:4px solid #a9c1ff}
 </style>
 </head>
 <body>
@@ -186,7 +189,7 @@ function renderFoot(){
   $("foot").innerHTML=`<span><i></i>Watching ${data.threads.length} ${data.threads.length===1?"chat":"chats"} · ${st.events} events seen, ${pct}% forgotten</span>`+
     (m.todos==="claude"?"<span>To-dos by Claude</span>":`<span class="warn" title="Add an Anthropic key in Mimetic's Settings">To-dos by stand-in rules</span>`)+
     (m.triage==="jev"?"<span>Triage by Jev</span>":`<span class="warn" title="Add a TypeSafe key in Mimetic's Settings">Triage by stand-in rules</span>`)+
-    `<span>Read-only</span>`;
+    `<span>${m.read_only?"Read-only":"Speaks for you in "+data.all.filter(x=>x.send).length+" "+(data.all.filter(x=>x.send).length===1?"chat":"chats")}</span>`;
 }
 
 function todoHTML(t,x){
@@ -213,6 +216,14 @@ function agentsHTML(t,tone){
         :`<div class="ag">${orbHTML(tone)}<b>${t.origin==="agent"?"Handed off by another agent":"Main thread"}</b><span>${esc(WORD[tone])}</span></div>`)+
     (kids.length?`<div class="h" style="font-size:11px;color:var(--winm);margin-top:4px">Sub-agents · ${kids.filter(k=>!left(k)&&k.todos.length).length} of ${kids.length} finished what they were asked</div>${kids.map(row).join("")}`:"")+
     `</div>`;
+}
+
+// answers Mimetic gave (or would give) when the agent stopped to ask; pick another to change it
+function decisionsHTML(t){
+  const ds=t.decisions||[];if(!ds.length)return"";
+  return `<div class="say"><div class="h">Decided for you · pick another option to change it</div>`+ds.slice(0,5).map(d=>
+    `<p style="margin:6px 0 4px;font-family:inherit">${esc(d.question)}</p>`+d.options.map((o,i)=>`<button class="pick${i===d.choice?" on":""}" data-decide="${esc(d.at)}" data-choice="${i}"><i></i><span>${esc(o)}</span></button>`).join("")+
+    `<div class="h" style="color:${d.flagged&&!d.changed?"#e0a84f":"#6b737c"}">${d.changed?"You changed this; the agent hears it, as you, the next time it stops.":d.flagged?"Jev wasn't sure, so this is the agent's own pick (or the easiest to undo).":"Jev picked this ("+Math.round(d.confidence*100)+"% sure)."}${d.sent?" Sent as you.":" Not sent: speaking for you is off in this chat."}</div>`).join("")+`</div>`;
 }
 
 // open first; done ones fold into a closed Done section
@@ -244,7 +255,9 @@ function renderPanel(){
   P.innerHTML=`<div><h5>${esc(t.title)}</h5><div class="meta">${esc(t.app)}${t.project?" · "+esc(t.project):""} · ${t.done} of ${t.todos.length} done · <span class="tw">${esc(WORD[tone])}</span></div></div>
     <div class="st2">${esc(t.why)} Last activity ${ago(t.last_event_at)}.</div>
     ${agentsHTML(t,tone)}
-    ${t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">Only drafted. Phase 1 never sends.</div></div>`:""}
+    ${decisionsHTML(t)}
+    ${t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":t.send?"Says as you when the agent stops":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">${t.send?"Speaking for you is on in this chat.":"Only drafted."}</div></div>`:""}
+    ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button></div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops, Mimetic sends your next message: the nudge, or your answer to its question. Never for a step that can't be undone.</div>`}
     ${t.todos.length?todosHTML(t):`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
     <details class="seen"${seenOpen?" open":""} id="seen"><summary>${data.mode.triage==="jev"?"What Jev saw":"What Mimetic saw"} <small>${t.seen.length} recent events, newest first</small></summary>${seen||'<div class="ev"><span>Nothing since Mimetic started.</span></div>'}</details>
     <div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
@@ -258,6 +271,16 @@ document.addEventListener("toggle",e=>{
 },true);
 document.addEventListener("click",e=>{
   const b=e.target.closest("button");if(!b||!data)return;
+  if(b.dataset.send){
+    b.disabled=true;
+    fetch("/api/send",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:sel,on:b.dataset.send==="1"})}).then(poll);
+    return;
+  }
+  if(b.dataset.decide){
+    b.disabled=true;
+    fetch("/api/decision",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:sel,at:b.dataset.decide,choice:+b.dataset.choice})}).then(poll);
+    return;
+  }
   if(b.dataset.todo){
     b.disabled=true;
     fetch("/api/todo",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:+b.dataset.todo,done:b.dataset.done==="1"})}).then(poll);

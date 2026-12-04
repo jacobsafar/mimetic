@@ -203,7 +203,8 @@ fn view(
     ThreadView {
         decisions,
         events: counts.get(&t.id).copied().unwrap_or(0),
-        draft: if open.is_empty() {
+        // once the agent is answered for you, the to-do nudge waits for its next stop
+        draft: if open.is_empty() || t.state == "decided" {
             None
         } else {
             Some(draft_for(&open))

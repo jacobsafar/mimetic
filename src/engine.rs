@@ -1110,6 +1110,7 @@ impl Engine {
             flagged,
             sent: sending,
             at: String::new(),
+            changed: false,
         };
         self.ledger.set_state(sid, "decided")?;
         self.ledger
@@ -1159,10 +1160,20 @@ impl Engine {
         let Some(v) = vs.iter().find(|v| v.kind == "decided" && v.at == at) else {
             anyhow::bail!("that answer wasn't found");
         };
-        let d: crate::decide::Decision = serde_json::from_str(&v.detail)?;
-        let (Some(was), Some(now)) = (d.options.get(d.choice), d.options.get(choice)) else {
+        let mut d: crate::decide::Decision = serde_json::from_str(&v.detail)?;
+        let (Some(was), Some(now)) = (
+            d.options.get(d.choice).cloned(),
+            d.options.get(choice).cloned(),
+        ) else {
             anyhow::bail!("no such option");
         };
+        if choice == d.choice {
+            return Ok(String::new());
+        }
+        d.choice = choice;
+        d.changed = true;
+        self.ledger
+            .rewrite_verdict(sid, "decided", at, &serde_json::to_string(&d)?)?;
         let line = format!(
             "Change of plan on \"{}\": go with \"{now}\" instead of \"{was}\".",
             d.question
