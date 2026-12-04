@@ -553,6 +553,14 @@ impl Engine {
             .get(thread)
             .map(|q| q.iter().map(|s| (s.line, s)).collect())
             .unwrap_or_default();
+        // the first line the judge was shown; anything older it couldn't see
+        let first = lines.keys().min().copied().unwrap_or(0);
+        let claimed_before = |t: &crate::ledger::Todo| {
+            t.status == "claimed"
+                && t.evidence
+                    .iter()
+                    .any(|e| e.at.line > 0 && e.at.line < first)
+        };
         let mut changed = 0;
         for it in items {
             let Some(n) = it.get("id").and_then(Value::as_u64).filter(|n| *n >= 1) else {
@@ -578,6 +586,9 @@ impl Engine {
                 "done" | "claimed" if cited.is_some() => "claimed",
                 // proof from before the lines shown: keep what was proven, not what was only claimed
                 "done" if t.status == "done" => "done",
+                // a claim from before the lines shown stays a claim: the judge can't see it, and
+                // nothing it cites says otherwise
+                "done" | "claimed" | "open" if cited.is_none() && claimed_before(t) => "claimed",
                 "done" | "claimed" => "open",
                 "open" => "open",
                 _ => continue,
@@ -788,7 +799,7 @@ Below are the person's to-dos from one chat, then what happened lately (L<line> 
 Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
 - done: a successful command result (a passing build, test run, install, deploy, merged PR) shows this exact to-do is done. Cite that result's line.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
-- open: not done, not mentioned, or the agent said it did not happen.
+- open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done earlier: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
 Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
 Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"line\": 123, \"why\": \"under 12 words\"}]

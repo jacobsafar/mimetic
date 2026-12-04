@@ -17,7 +17,13 @@ import WebKit
 let port = ProcessInfo.processInfo.environment["MIMETIC_PORT"] ?? "7457"
 let base = "http://127.0.0.1:\(port)"
 
-struct Todo: Decodable { let id: Int64; let text: String; let status: String }
+struct Evidence: Decodable { let note: String }
+struct Todo: Decodable {
+    let id: Int64; let text: String; let status: String
+    let evidence: [Evidence]?
+    /// you marked it yourself; nothing automatic changes it
+    var byYou: Bool { (evidence ?? []).contains { $0.note.hasPrefix("you: ") } }
+}
 struct ThreadInfo: Decodable {
     let id: String; let title: String; let app: String; let state: String; let why: String
     let todos: [Todo]; let done: Int; let draft: String?
@@ -53,12 +59,14 @@ enum Daemon {
         _ = try? await session.data(for: req)
     }
 
-    static func setTodo(_ id: Int64, done: Bool) async {
+    static func setTodo(_ id: Int64, done: Bool, notATodo: Bool = false) async {
         guard let u = URL(string: "\(base)/api/todo") else { return }
         var req = URLRequest(url: u)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        req.httpBody = try? JSONSerialization.data(withJSONObject: ["id": id, "done": done])
+        var body: [String: Any] = ["id": id, "done": done]
+        if notATodo { body["status"] = "not_a_todo" }
+        req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         _ = try? await session.data(for: req)
     }
 
@@ -1028,6 +1036,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let d, !d.hovering { self?.label.hide() }
         }
         poll()
+        // a chat already underway: ask once about the to-dos Mimetic has no proof for
+        Task { @MainActor [weak self, weak d] in
+            guard let self else { return }
+            await Daemon.setWatched(self.drops.compactMap(\.attachment).map(\.threadId))
+            guard let s = await Daemon.state() else { return }
+            self.threads = s
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            guard let d, d.attachment?.threadId == id, !d.view.dragging,
+                  let t = self.threads[id], t.todos.contains(where: { !$0.byYou && $0.status != "done" }) else { return }
+            self.clicked(d, ask: true)
+        }
     }
 
     func remove(_ d: Drop) {
@@ -1045,7 +1064,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     // MARK: clicking
 
-    func clicked(_ d: Drop) {
+    func clicked(_ d: Drop, ask: Bool = false) {
         guard !d.dispenser, let a = d.attachment else { return }
         label.hide()
         let pop = NSPopover()
@@ -1054,7 +1073,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             thread: threads[a.threadId], fallback: a.title, up: daemonUp,
             subagents: (threads[a.threadId]?.subagents ?? []).compactMap { threads[$0] },
             open: { [weak self] in pop.close(); self?.openDashboard(a.threadId) },
-            detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } }
+            detach: { [weak self, weak d] in pop.close(); if let d { self?.remove(d) } },
+            ask: ask
         ))
         popover = pop
         NSApp.activate(ignoringOtherApps: true)
@@ -1265,8 +1285,36 @@ struct Card: View {
     let subagents: [ThreadInfo]
     let open: () -> Void
     let detach: () -> Void
+    /// just attached to a chat already underway: ask about what has no proof yet
+    var ask = false
     @State private var marked: [Int64: String] = [:]
     @State private var showDone = false
+    @State private var answered: Set<Int64> = []
+
+    /// A to-do Mimetic has no proof for and you haven't answered: open, or only claimed.
+    func unsure(_ x: Todo) -> Bool { !x.byYou && x.status != "done" && !answered.contains(x.id) }
+
+    /// One question: did this get done?
+    func askRow(_ x: Todo) -> some View {
+        VStack(alignment: .leading, spacing: 5) {
+            Text(x.text).font(.callout).fixedSize(horizontal: false, vertical: true)
+            HStack(spacing: 6) {
+                Button("Done") {
+                    answered.insert(x.id); marked[x.id] = "done"
+                    Task { await Daemon.setTodo(x.id, done: true) }
+                }
+                Button("Not yet") { answered.insert(x.id) }
+                    .help("Leave it open; Mimetic keeps watching for proof")
+                Button("Not a to-do") {
+                    answered.insert(x.id); marked[x.id] = "dropped"
+                    Task { await Daemon.setTodo(x.id, done: false, notATodo: true) }
+                }
+            }
+            .controlSize(.small)
+        }
+        .padding(8)
+        .background(RoundedRectangle(cornerRadius: 8).fill(Color.secondary.opacity(0.08)))
+    }
 
     func status(_ x: Todo) -> String { marked[x.id] ?? x.status }
 
@@ -1295,10 +1343,17 @@ struct Card: View {
             Text(thread?.title ?? fallback).font(.headline).lineLimit(2)
             if let t = thread {
                 Text("\(t.app) · \(Tone.of(t.state).label). \(t.why)").font(.caption).foregroundColor(.secondary)
-                if t.todos.isEmpty {
+                let questions = ask ? t.todos.filter(unsure) : []
+                if !questions.isEmpty {
+                    Text("THIS CHAT WAS ALREADY GOING · DID THESE GET DONE?").font(.caption2).foregroundColor(.secondary)
+                    Text("Mimetic can't see proof for these yet. What you say here counts as proof.")
+                        .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                    ForEach(Array(questions.prefix(6)), id: \.id) { x in askRow(x) }
+                    if questions.count > 6 { Text("\(questions.count - 6) more after these").font(.caption).foregroundColor(.secondary) }
+                } else if t.todos.isEmpty {
                     Text("No to-dos from your words yet.").font(.callout).foregroundColor(.secondary)
                 } else {
-                    let open = t.todos.filter { status($0) != "done" }
+                    let open = t.todos.filter { status($0) != "done" && status($0) != "dropped" }
                     let done = t.todos.filter { status($0) == "done" }
                     Text("TO-DOS · \(done.count) OF \(t.todos.count) DONE · CLICK A CIRCLE TO MARK IT").font(.caption2).foregroundColor(.secondary)
                     ForEach(Array(open.prefix(10)), id: \.id) { x in row(x) }

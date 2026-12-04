@@ -340,6 +340,24 @@ impl Ledger {
         Ok(thread)
     }
 
+    /// You said it isn't a to-do: it leaves the list, and nothing automatic brings it back.
+    pub fn drop_by_you(&self, todo: i64) -> Result<String> {
+        let thread: String =
+            self.db
+                .query_row("SELECT thread_id FROM todos WHERE id=?1", [todo], |r| {
+                    r.get(0)
+                })?;
+        let ev = [Evidence {
+            note: format!("{YOU}not a to-do"),
+            at: crate::model::Pointer {
+                path: String::new(),
+                line: 0,
+            },
+        }];
+        self.set_todo(todo, "dropped", &ev)?;
+        Ok(thread)
+    }
+
     pub fn transcript(&self, thread: &str) -> Result<Option<String>> {
         Ok(self
             .db
