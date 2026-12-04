@@ -663,6 +663,10 @@ fn spawn_watcher(shared: Shared) -> Result<()> {
     Ok(())
 }
 
+/// How long a Stop hook waits for the daemon, in seconds: under the hook's own timeout.
+const STOP_WAIT: u64 = 8;
+const _: () = assert!(STOP_WAIT < mimetic::hooks::HOOK_TIMEOUT);
+
 /// Never fails: if the daemon is down, the hook is a no-op. It waits for the daemon only at a
 /// Stop, where the answer can be a nudge you let Mimetic send into that chat.
 async fn hook(harness: &str) {
@@ -673,7 +677,13 @@ async fn hook(harness: &str) {
         let stop = body.get("hook_event_name").and_then(Value::as_str) == Some("Stop");
         let client = reqwest::Client::builder()
             .no_proxy()
-            .timeout(std::time::Duration::from_secs(if stop { 25 } else { 3 }))
+            // Claude Code and Codex stop a hook after the 10 s Mimetic installs it with, so answer
+            // within that or the nudge is lost
+            .timeout(std::time::Duration::from_secs(if stop {
+                STOP_WAIT
+            } else {
+                3
+            }))
             .build();
         if let Ok(c) = client
             && let Ok(r) = c

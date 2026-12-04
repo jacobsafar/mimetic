@@ -22,6 +22,9 @@ const CODEX_EVENTS: &[&str] = &[
     "PreCompact",
 ];
 
+/// Seconds Claude Code and Codex give Mimetic's hook before stopping it.
+pub const HOOK_TIMEOUT: u64 = 10;
+
 pub struct Plan {
     pub path: PathBuf,
     pub before: Value,
@@ -138,7 +141,7 @@ pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
             })
         });
         if !present {
-            arr.push(json!({"hooks": [{"type": "command", "command": command, "timeout": 10}]}));
+            arr.push(json!({"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}));
         }
     }
     cfg
