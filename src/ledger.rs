@@ -144,7 +144,7 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 3 {
+        if v >= 4 {
             return Ok((0, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -193,8 +193,8 @@ impl Ledger {
                 params![id, next, serde_json::to_string(&kept)?],
             )?;
         }
-        if v == 2 {
-            // version 2 judged clipped notes too harshly. Threads you watch are judged again
+        if v >= 2 {
+            // versions 2 and 3 judged proof too loosely or too harshly. Threads you watch are judged again
             // from their transcripts: clear their proof and their read position.
             let watched: Vec<(String, Option<String>)> = {
                 let mut st = tx.prepare("SELECT w.thread_id, t.transcript FROM watched w LEFT JOIN threads t ON t.id=w.thread_id")?;
@@ -215,7 +215,7 @@ impl Ledger {
                 }
             }
         }
-        tx.execute_batch("PRAGMA user_version=3")?;
+        tx.execute_batch("PRAGMA user_version=4")?;
         tx.commit()?;
         Ok((dropped, reopened))
     }

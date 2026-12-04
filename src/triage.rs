@@ -340,28 +340,84 @@ fn is_check(ctx: &str) -> bool {
     {
         return false;
     }
-    let l = input.to_lowercase();
-    [
+    // what runs, not what it searches for: drop quoted text ("grep 'install|passed'")
+    // tool input is often JSON: {"command": "..."} or {"cmd": ["bash", "-lc", "..."]}
+    let cmd = match serde_json::from_str::<Value>(input) {
+        Ok(Value::Object(m)) => match m.get("command").or_else(|| m.get("cmd")) {
+            Some(Value::String(c)) => c.clone(),
+            Some(Value::Array(a)) => a
+                .iter()
+                .filter_map(Value::as_str)
+                .collect::<Vec<_>>()
+                .join(" "),
+            _ => input.to_string(),
+        },
+        _ => input.to_string(),
+    };
+    let mut bare = String::new();
+    let mut q: Option<char> = None;
+    for c in cmd.to_lowercase().chars() {
+        match q {
+            Some(o) if c == o => q = None,
+            Some(_) => {}
+            None if c == '\'' || c == '"' => q = Some(c),
+            None => bare.push(c),
+        }
+    }
+    let toks: Vec<&str> = bare
+        .split(|c: char| c.is_whitespace() || ";&|()".contains(c))
+        .filter(|t| !t.is_empty())
+        .map(|t| t.rsplit('/').next().unwrap_or(t))
+        .collect();
+    const PROGS: &[&str] = &[
+        "xcodebuild",
+        "pytest",
+        "vitest",
+        "jest",
+        "tsc",
+        "eslint",
+        "ruff",
+        "mypy",
+        "playwright",
+    ];
+    const RUNNERS: &[&str] = &[
+        "cargo",
+        "npm",
+        "pnpm",
+        "yarn",
+        "bun",
+        "npx",
+        "swift",
+        "go",
+        "make",
+        "xcrun",
+        "gh",
+        "uv",
+        "deno",
+        "gradle",
+        "./gradlew",
+        "mix",
+    ];
+    const VERBS: &[&str] = &[
         "test",
+        "tests",
+        "build",
+        "check",
+        "lint",
+        "typecheck",
+        "clippy",
+        "devicectl",
+        "pr",
+        "api",
         "vitest",
         "jest",
         "pytest",
-        "cargo check",
-        "cargo build",
-        "build",
-        "lint",
-        "tsc",
-        "typecheck",
-        "type-check",
-        "xcodebuild",
-        "gh pr",
-        "gh api",
-        "pulls",
-        "ci ",
-        "check",
-    ]
-    .iter()
-    .any(|k| l.contains(k))
+        "e2e",
+    ];
+    toks.iter().any(|t| PROGS.contains(t))
+        || toks
+            .windows(2)
+            .any(|w| RUNNERS.contains(&w[0]) && (VERBS.contains(&w[1]) || w[1] == "run"))
 }
 
 fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
@@ -398,8 +454,10 @@ fn heuristic(ev: &Event, ctx: &str, open: &[&Todo]) -> Judgement {
         || l.contains("0 failed")
         || l.contains("tests pass")
         || l.contains("build succeeded")
-        || l.contains("finished `");
-    let pr = l.contains("/pull/") || l.contains("merged");
+        || l.contains("finished `")
+        || l.contains("app installed")
+        || l.contains("installed on");
+    let pr = ctx.to_lowercase().contains("gh ") && (l.contains("/pull/") || l.contains("merged"));
     let proof = match &ev.kind {
         // proof is a check that passed (or a PR), tied to the command that produced it
         EventKind::ToolResult {
@@ -480,6 +538,23 @@ mod tests {
             &open,
         );
         assert!(j.proof >= 0.8 && j.todo == Some(1), "{j:?}");
+    }
+
+    #[test]
+    fn searching_output_for_words_is_not_a_check() {
+        assert!(!is_check(
+            "Bash tmux capture-pane -p | grep -nE 'install|Install|TEST passed'"
+        ));
+        assert!(!is_check("Bash python3 - <<'EOF' open('build.swift') EOF"));
+        assert!(is_check(
+            "Bash cd ~/gg && xcodebuild -scheme G -destination 'id=1' build"
+        ));
+        assert!(is_check("Bash pnpm test webhook"));
+        assert!(is_check("exec_command cargo test -q"));
+        assert!(is_check("Bash {\"command\":\"pnpm test webhook handler\"}"));
+        assert!(is_check(
+            "shell {\"cmd\":[\"bash\",\"-lc\",\"cargo test\"]}"
+        ));
     }
 
     #[test]

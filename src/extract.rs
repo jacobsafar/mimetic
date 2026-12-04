@@ -471,8 +471,12 @@ fn ask(s: &str) -> Option<String> {
     if ask.split_whitespace().count() < 2 {
         return None;
     }
-    // "keep going", "get it all done": nothing in it could ever be checked off
-    if crate::triage::words(ask).is_empty() {
+    // "keep going", "get it all done", "do what you think": nothing in it could be checked off
+    let al = ask.to_lowercase();
+    if crate::triage::words(ask).is_empty()
+        || al.starts_with("do what you")
+        || al.starts_with("do whatever")
+    {
         return None;
     }
     Some(ask.to_string())
