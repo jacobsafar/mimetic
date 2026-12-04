@@ -609,7 +609,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if let s = state { i.state = s ? .on : .off }
             m.addItem(i)
         }
-        let head = NSMenuItem(title: daemonUp ? "Watching \(threads.count) threads" : "Starting the watcher…", action: nil, keyEquivalent: "")
+        let attached = Set(drops.compactMap(\.attachment).map(\.threadId)).count
+        let head = NSMenuItem(title: !daemonUp ? "Starting the watcher…" : attached == 0 ? "No chats watched yet: drag a drop onto one" : attached == 1 ? "Watching 1 chat" : "Watching \(attached) chats", action: nil, keyEquivalent: "")
         head.isEnabled = false
         m.addItem(head)
         m.addItem(.separator())
