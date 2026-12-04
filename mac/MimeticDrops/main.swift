@@ -837,7 +837,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let p = toCG(d.panel.frame.center)
             if let w = onscreenWindows().first(where: { $0.number == a.window }) {
                 Task { @MainActor in
-                    let cands = await Daemon.match(title: "", texts: []) ?? []
+                    let cands = await Daemon.match(title: "", app: w.owner, texts: []) ?? []
                     self.pick(d, w, p, cands, note: "Watch which thread instead?")
                 }
             }
