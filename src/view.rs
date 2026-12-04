@@ -210,17 +210,20 @@ fn view(
         Some(_) => "you".to_string(),
         None => t.origin.clone(),
     };
+    // only the answer to the question the agent is stopped on now: once you write again, or the
+    // agent stops for anything else, it's history
     let decisions = t
         .verdicts
         .iter()
         .rev()
+        .take_while(|_| t.state == "decided")
         .filter(|v| v.kind == "decided")
         .filter_map(|v| {
             let mut d: crate::decide::Decision = serde_json::from_str(&v.detail).ok()?;
             d.at = v.at.clone();
             Some(d)
         })
-        .take(20)
+        .take(1)
         .collect();
     ThreadView {
         decisions,
