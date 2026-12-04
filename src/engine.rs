@@ -39,7 +39,12 @@ pub struct Engine {
     replies: HashMap<(String, u64), Vec<Seen>>,
     /// the older lines the judge was last shown per thread, so it can cite them
     shown: HashMap<String, Vec<Seen>>,
+    /// the last line the judge saw per thread; it's asked again only about what came after
+    pub reviewed: HashMap<String, u64>,
 }
+
+/// Lines from before the last review the judge sees again, so new events have context.
+const REVIEW_CONTEXT: usize = 20;
 
 /// How much of what the agent did after an older message of yours the judge gets to see.
 const REPLY_CAP: usize = 12;
@@ -199,6 +204,7 @@ impl Engine {
             state_cache: HashMap::new(),
             t3_gen: 0,
             shown: HashMap::new(),
+            reviewed: HashMap::new(),
         }
     }
 
@@ -792,11 +798,23 @@ impl Engine {
                 shown.extend(lines.iter().cloned());
             }
         }
+        // only what's new since the judge last looked, with a little before it for context
+        let from = match self.reviewed.get(thread) {
+            Some(r) => seen
+                .iter()
+                .position(|s| s.line > *r)
+                .unwrap_or(seen.len())
+                .saturating_sub(REVIEW_CONTEXT),
+            None => 0,
+        };
         p.push_str("\nWHAT HAPPENED LATELY (oldest first; earlier lines are not shown)\n");
-        for s in seen {
+        for s in seen.iter().skip(from) {
             if let Some(l) = say(s) {
                 p.push_str(&l);
             }
+        }
+        if let Some(last) = seen.back() {
+            self.reviewed.insert(thread.to_string(), last.line);
         }
         self.shown.insert(thread.to_string(), shown);
         Ok(Some((p, todos.iter().map(|t| t.id).collect())))
@@ -993,6 +1011,54 @@ impl Engine {
             &format!("{judge} checked the to-dos; {changed} changed"),
         )?;
         Ok(changed)
+    }
+
+    /// Read what a hook points at (the thread and its transcript) without acting on it.
+    pub async fn read_hook(&mut self, harness: Harness, payload: &Value) -> Result<()> {
+        let sid = payload
+            .get("session_id")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let cwd = payload.get("cwd").and_then(Value::as_str);
+        let tp = payload
+            .get("transcript_path")
+            .and_then(Value::as_str)
+            .filter(|p| !p.is_empty());
+        if !sid.is_empty() {
+            let now = chrono::Utc::now().to_rfc3339();
+            self.ledger
+                .upsert_thread(sid, harness.as_str(), cwd, tp, Some(&now))?;
+        }
+        if let Some(p) = tp
+            && std::path::Path::new(p).exists()
+        {
+            self.ingest_file(harness, p).await?;
+        }
+        Ok(())
+    }
+
+    /// At a stop: the watched chat and its sub-agents that have open to-dos and something new
+    /// since the judge last looked. Empty means the judge isn't asked at all.
+    pub fn due_for_review(&self, sid: &str) -> Vec<String> {
+        if !self.ledger.watched().unwrap_or_default().contains(sid) {
+            return vec![];
+        }
+        let mut ids = vec![sid.to_string()];
+        ids.extend(self.children(sid));
+        ids.into_iter()
+            .filter(|id| {
+                let Some(last) = self.seen.get(id).and_then(|q| q.back()).map(|s| s.line) else {
+                    return false;
+                };
+                let open = self
+                    .ledger
+                    .todos(id)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|t| t.status != "done" && t.status != "dropped");
+                open && self.reviewed.get(id).is_none_or(|r| last > *r)
+            })
+            .collect()
     }
 
     /// Handle a raw hook payload from Claude Code or Codex.
