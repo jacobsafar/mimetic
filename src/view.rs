@@ -17,7 +17,7 @@ pub struct State {
 #[derive(Serialize)]
 pub struct Mode {
     pub todos: &'static str,
-    /// the AI judge: "claude", "codex" (your own sign-in), or null for word matching
+    /// the AI judge: "on" (your own Claude Code or Codex accounts), or null for word matching
     pub judge: Option<&'static str>,
     pub triage: &'static str,
     pub read_only: bool,
@@ -81,7 +81,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
     Ok(State {
         mode: Mode {
             todos: e.extractor.name(),
-            judge: crate::judge_cli::Provider::from_env().map(|p| p.name()),
+            judge: crate::judge_cli::judge_on().map(|_| "on"),
             triage: e.judge.name(),
             read_only: true,
         },

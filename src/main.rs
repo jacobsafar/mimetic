@@ -112,9 +112,16 @@ async fn daemon(watch: bool) -> Result<()> {
         spawn_watcher(shared.clone())?;
         tokio::spawn(backfill(shared.clone()));
         tokio::spawn(t3_titles(shared.clone()));
-        if let Some(p) = mimetic::judge_cli::Provider::from_env() {
-            eprintln!("mimetic: the judge is {} (your own sign-in)", p.name());
-            tokio::spawn(reviews(shared.clone(), p));
+        if mimetic::judge_cli::judge_on().is_some() {
+            let names: Vec<String> = mimetic::judge_cli::judges(&mimetic::providers::load())
+                .into_iter()
+                .map(|a| a.name)
+                .collect();
+            eprintln!(
+                "mimetic: the judge asks {} (your own sign-ins)",
+                names.join(", then ")
+            );
+            tokio::spawn(reviews(shared.clone()));
         }
     }
     let app = Router::new()
@@ -143,8 +150,9 @@ async fn daemon(watch: bool) -> Result<()> {
         .route("/api/watched", post(api_watched))
         .route(
             "/api/providers",
-            get(|| async { Json(mimetic::judge_cli::status().await) }),
+            get(|| async { Json(mimetic::judge_cli::status().await) }).post(api_save_providers),
         )
+        .route("/api/providers/import-t3", post(api_import_t3))
         .route("/api/review", post(api_review))
         .route("/api/todo", post(api_todo))
         .route("/hook/{harness}", post(on_hook))
@@ -248,12 +256,25 @@ async fn api_match(
     }
 }
 
+/// Where chats are saved: the default folders plus each connected account's own, each folder
+/// once even when one links to another.
 fn roots() -> Vec<(std::path::PathBuf, Harness)> {
     let home = dirs::home_dir().unwrap_or_default();
-    vec![
+    let mut all = vec![
         (home.join(".claude/projects"), Harness::Claude),
         (home.join(".codex/sessions"), Harness::Codex),
-    ]
+    ];
+    for a in mimetic::providers::load() {
+        let h = match a.driver {
+            mimetic::judge_cli::Provider::Claude => Harness::Claude,
+            mimetic::judge_cli::Provider::Codex => Harness::Codex,
+        };
+        all.push((a.transcripts(), h));
+    }
+    let mut seen = std::collections::HashSet::new();
+    all.into_iter()
+        .filter(|(p, _)| seen.insert(std::fs::canonicalize(p).unwrap_or(p.clone())))
+        .collect()
 }
 
 /// On start, read transcripts touched in the last MIMETIC_BACKFILL_HOURS (default 48), oldest
@@ -333,47 +354,75 @@ struct ReviewReq {
     id: String,
 }
 
+/// Save your accounts (from Settings).
+async fn api_save_providers(Json(list): Json<Vec<mimetic::providers::Account>>) -> Json<Value> {
+    match mimetic::providers::save(&list) {
+        Ok(()) => Json(mimetic::judge_cli::status().await),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
+/// Add the Claude Code and Codex accounts T3 Code has (its settings are only read).
+async fn api_import_t3() -> Json<Value> {
+    let t3 = std::fs::read_to_string(mimetic::providers::t3_settings())
+        .ok()
+        .and_then(|s| serde_json::from_str::<Value>(&s).ok());
+    let Some(t3) = t3 else {
+        return Json(json!({"error": "T3 Code's settings weren't found on this Mac."}));
+    };
+    let merged = mimetic::providers::merge(
+        &mimetic::providers::load(),
+        &mimetic::providers::from_t3(&t3),
+    );
+    match mimetic::providers::save(&merged) {
+        Ok(()) => Json(mimetic::judge_cli::status().await),
+        Err(err) => Json(json!({"error": err.to_string()})),
+    }
+}
+
 /// Ask the judge about one thread now.
 async fn api_review(State(s): State<Shared>, Json(r): Json<ReviewReq>) -> Json<Value> {
-    let Some(p) = mimetic::judge_cli::Provider::from_env() else {
+    if mimetic::judge_cli::judge_on().is_none() {
         return Json(
-            json!({"error": "No judge: sign in to Claude Code or Codex in Mimetic's Settings and pick one."}),
+            json!({"error": "No judge: connect a Claude Code or Codex account in Mimetic's Settings and turn the judge on."}),
         );
-    };
-    match review(&s, p, &r.id).await {
+    }
+    match review(&s, &r.id).await {
         Ok(n) => Json(json!({"changed": n})),
         Err(err) => Json(json!({"error": format!("{err:#}")})),
     }
 }
 
-async fn review(s: &Shared, p: mimetic::judge_cli::Provider, id: &str) -> Result<usize> {
+async fn review(s: &Shared, id: &str) -> Result<usize> {
+    // read each time, so accounts you connect apply without a restart
+    let accounts = mimetic::judge_cli::judges(&mimetic::providers::load());
     let mut changed = 0;
     // a sub-agent's brief is read by the judge once: only what it must deliver stays a to-do
     let brief = s.lock().await.brief_prompt(id)?;
     if let Some(prompt) = brief {
-        let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+        let (answer, by) = mimetic::judge_cli::ask_any(&accounts, &prompt).await?;
         let _ = std::fs::write(
             mimetic::judge_cli::workdir().join(format!("last-brief-{}.txt", short(id))),
             format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
         );
-        changed += s.lock().await.apply_brief(id, &answer, p.name())?;
+        changed += s.lock().await.apply_brief(id, &answer, by)?;
     }
     // build the question under the lock, ask without it (it takes a while), apply under it
     let Some((prompt, ids)) = s.lock().await.review_prompt(id)? else {
         return Ok(changed);
     };
-    let answer = mimetic::judge_cli::ask(p, &prompt).await?;
+    let (answer, by) = mimetic::judge_cli::ask_any(&accounts, &prompt).await?;
     // the last question and answer per chat, to see why the judge decided what it did
     let dir = mimetic::judge_cli::workdir();
     let _ = std::fs::write(
         dir.join(format!("last-review-{}.txt", short(id))),
         format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
     );
-    Ok(changed + s.lock().await.apply_review(id, &ids, &answer, p.name())?)
+    Ok(changed + s.lock().await.apply_review(id, &ids, &answer, by)?)
 }
 
 /// Watched chats get judged when something new happened in them, at most every 2 minutes each.
-async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
+async fn reviews(s: Shared) {
     let mut last: std::collections::HashMap<String, (u64, std::time::Instant)> = Default::default();
     loop {
         tokio::time::sleep(std::time::Duration::from_secs(20)).await;
@@ -394,17 +443,12 @@ async fn reviews(s: Shared, p: mimetic::judge_cli::Provider) {
         };
         for (id, mark) in due {
             last.insert(id.clone(), (mark, std::time::Instant::now()));
-            match review(&s, p, &id).await {
+            match review(&s, &id).await {
                 Ok(n) => eprintln!(
-                    "mimetic: {} checked {}: {n} to-dos changed",
-                    p.name(),
+                    "mimetic: the judge checked {}: {n} to-dos changed",
                     short(&id)
                 ),
-                Err(err) => eprintln!(
-                    "mimetic: {} couldn't check {}: {err:#}",
-                    p.name(),
-                    short(&id)
-                ),
+                Err(err) => eprintln!("mimetic: the judge couldn't check {}: {err:#}", short(&id)),
             }
         }
     }

@@ -38,7 +38,16 @@ struct ThreadInfo: Decodable {
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
 struct MatchResp: Decodable { let candidates: [Candidate] }
-struct ProviderStatus: Decodable { let installed: Bool; let signed_in: Bool; let login: String; let path: String? }
+/// One Claude Code or Codex account, in its own home folder, the way T3 Code keeps them.
+struct Account: Codable, Identifiable, Equatable {
+    var id: String; var driver: String; var name: String; var home: String?; var enabled: Bool
+}
+struct AccountStatus: Decodable {
+    let id: String; let driver: String; let name: String; let home: String?; let enabled: Bool
+    let installed: Bool; let signed_in: Bool; let path: String?
+    var account: Account { Account(id: id, driver: driver, name: name, home: home, enabled: enabled) }
+}
+struct ProvidersResp: Decodable { let accounts: [AccountStatus]; let t3: Bool? }
 
 enum Daemon {
     static let session: URLSession = {
@@ -76,18 +85,33 @@ enum Daemon {
         _ = try? await session.data(for: req)
     }
 
-    static func providers() async -> [String: ProviderStatus] {
-        guard let u = URL(string: "\(base)/api/providers") else { return [:] }
+    static func providers() async -> ProvidersResp? {
+        guard let u = URL(string: "\(base)/api/providers") else { return nil }
         var req = URLRequest(url: u)
-        req.timeoutInterval = 20
-        guard let (d, _) = try? await session.data(for: req),
-              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
-        var out: [String: ProviderStatus] = [:]
-        for k in ["claude", "codex"] {
-            if let v = o[k], let data = try? JSONSerialization.data(withJSONObject: v),
-               let st = try? JSONDecoder().decode(ProviderStatus.self, from: data) { out[k] = st }
-        }
-        return out
+        req.timeoutInterval = 30
+        guard let (d, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(ProvidersResp.self, from: d)
+    }
+
+    static func saveProviders(_ list: [Account]) async -> ProvidersResp? {
+        guard let u = URL(string: "\(base)/api/providers") else { return nil }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = try? JSONEncoder().encode(list)
+        guard let (d, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(ProvidersResp.self, from: d)
+    }
+
+    /// Bring over T3 Code's Claude Code and Codex accounts (T3's settings are only read).
+    static func importT3() async -> ProvidersResp? {
+        guard let u = URL(string: "\(base)/api/providers/import-t3") else { return nil }
+        var req = URLRequest(url: u)
+        req.httpMethod = "POST"
+        req.timeoutInterval = 30
+        guard let (d, _) = try? await session.data(for: req) else { return nil }
+        return try? JSONDecoder().decode(ProvidersResp.self, from: d)
     }
 
     static func match(title: String, app: String, texts: [String]) async -> [Candidate]? {
@@ -1436,30 +1460,65 @@ struct SettingsView: View {
     @State private var atLogin = SMAppService.mainApp.status == .enabled
     @State private var note = ""
     @State private var hooksNote = ""
-    @State private var judge = UserDefaults.standard.string(forKey: "judge") ?? "off"
+    @State private var judge = (UserDefaults.standard.string(forKey: "judge") ?? "off") == "off" ? "off" : "on"
     @State private var judgeNote = ""
-    @State private var providers: [String: ProviderStatus] = [:]
+    @State private var accounts: [AccountStatus] = []
+    @State private var t3 = false
     @State private var checking = true
+
+    func show(_ r: ProvidersResp?) {
+        if let r { accounts = r.accounts; t3 = r.t3 ?? false }
+        checking = false
+    }
 
     func loadProviders() async {
         checking = true
-        providers = await Daemon.providers()
-        checking = false
+        show(await Daemon.providers())
+    }
+
+    /// Save the list; the watcher restarts so it also reads each account's own chats.
+    func save(_ list: [Account]) {
+        checking = true
+        Task {
+            show(await Daemon.saveProviders(list))
+            Backend.restart()
+        }
+    }
+
+    /// A Claude Code or Codex account in a folder you pick (its CLAUDE_CONFIG_DIR or CODEX_HOME).
+    func addAccount(_ driver: String) {
+        let panel = NSOpenPanel()
+        panel.canChooseDirectories = true
+        panel.canChooseFiles = false
+        panel.canCreateDirectories = true
+        panel.showsHiddenFiles = true
+        panel.message = "Pick the folder this \(driver == "claude" ? "Claude Code" : "Codex") account keeps its sign-in in, for example ~/.claude-work"
+        panel.directoryURL = FileManager.default.homeDirectoryForCurrentUser
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        let home = url.path.replacingOccurrences(of: FileManager.default.homeDirectoryForCurrentUser.path, with: "~")
+        let name = url.lastPathComponent.trimmingCharacters(in: CharacterSet(charactersIn: "."))
+        var list = accounts.map(\.account)
+        list.append(Account(id: "\(driver)-\(UUID().uuidString.prefix(8))", driver: driver, name: name.isEmpty ? driver : name, home: home, enabled: true))
+        save(list)
     }
 
     /// Opens Terminal on the provider's own login (claude auth login / codex login), the same
     /// way T3 Code has you sign in. Mimetic never sees the password or token.
-    func signIn(_ k: String, _ st: ProviderStatus) {
+    func signIn(_ a: AccountStatus) {
         let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("mimetic")
         try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let f = dir.appendingPathComponent("sign-in-\(k).command")
-        let bin = st.path.map { "'\($0)'" } ?? k
-        let args = k == "claude" ? "auth login" : "login"
-        let script = "#!/bin/zsh -l\n\(bin) \(args)\necho\necho 'Done. Close this window and click Check again in Mimetic.'\n"
+        let f = dir.appendingPathComponent("sign-in-\(a.id).command")
+        let bin = a.path.map { "'\($0)'" } ?? a.driver
+        let args = a.driver == "claude" ? "auth login" : "login"
+        let home = a.home.map { h -> String in
+            let v = a.driver == "claude" ? "CLAUDE_CONFIG_DIR" : "CODEX_HOME"
+            return "export \(v)=\"\(h.replacingOccurrences(of: "~", with: "$HOME"))\"\n"
+        } ?? ""
+        let script = "#!/bin/zsh -l\necho 'Signing in \(a.name)'\n\(home)\(bin) \(args)\necho\necho 'Done. Close this window and click Check again in Mimetic.'\n"
         try? script.write(to: f, atomically: true, encoding: .utf8)
         try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
         NSWorkspace.shared.open(f)
-        judgeNote = "Finish signing in in the Terminal window, then click Check again."
+        judgeNote = "Finish signing in \(a.name) in the Terminal window, then click Check again."
     }
 
     var inApplications: Bool {
@@ -1486,39 +1545,54 @@ struct SettingsView: View {
                 }
                 if !hooksNote.isEmpty { Text(hooksNote).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
             }
-            Section(header: Text("AI judge: sign in like T3 Code")) {
-                Text("Mimetic asks Claude Code or Codex whether each to-do is really done, using the sign-in you already have there. No keys or passwords go to Mimetic.")
+            Section(header: Text("Accounts: sign in like T3 Code")) {
+                Text("Connect as many Claude Code and Codex accounts as you like, each signed in through its own app in its own folder. Mimetic reads the chats in each one, and the judge asks them in order, moving on when one is signed out or out of usage. No keys or passwords go to Mimetic.")
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
-                ForEach(["claude", "codex"], id: \.self) { k in
+                if accounts.isEmpty {
+                    Text(checking ? "Checking…" : "Start the watcher first").font(.caption).foregroundColor(.secondary)
+                }
+                ForEach(accounts, id: \.id) { a in
                     HStack {
-                        Text(k == "claude" ? "Claude (Claude Code)" : "ChatGPT (Codex)")
-                        Spacer()
-                        if let st = providers[k] {
-                            if st.signed_in {
-                                SwiftUI.Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
-                            } else if st.installed {
-                                Button("Sign in…") { signIn(k, st) }
-                            } else {
-                                Button("Install…") { NSWorkspace.shared.open(URL(string: k == "claude" ? "https://code.claude.com/docs/en/setup" : "https://github.com/openai/codex")!) }
-                            }
-                        } else {
-                            Text(checking ? "Checking…" : "Start the watcher first").font(.caption).foregroundColor(.secondary)
+                        Toggle("", isOn: Binding(get: { a.enabled }, set: { on in
+                            save(accounts.map { $0.id == a.id ? Account(id: a.id, driver: a.driver, name: a.name, home: a.home, enabled: on) : $0.account })
+                        })).labelsHidden()
+                        VStack(alignment: .leading, spacing: 1) {
+                            Text(a.name)
+                            Text("\(a.driver == "claude" ? "Claude Code" : "Codex") · \(a.home ?? (a.driver == "claude" ? "~/.claude" : "~/.codex"))")
+                                .font(.caption).foregroundColor(.secondary)
                         }
+                        Spacer()
+                        if a.signed_in {
+                            SwiftUI.Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
+                        } else if a.installed {
+                            Button("Sign in…") { signIn(a) }
+                        } else {
+                            Button("Install…") { NSWorkspace.shared.open(URL(string: a.driver == "claude" ? "https://code.claude.com/docs/en/setup" : "https://github.com/openai/codex")!) }
+                        }
+                        Button { save(accounts.filter { $0.id != a.id }.map(\.account)) } label: { Image(systemName: "minus.circle") }
+                            .buttonStyle(.borderless).help("Remove this account from Mimetic (its sign-in stays)")
                     }
+                }
+                HStack {
+                    Menu("Add account") {
+                        Button("Claude Code…") { addAccount("claude") }
+                        Button("Codex…") { addAccount("codex") }
+                    }
+                    .fixedSize()
+                    if t3 {
+                        Button("Import from T3 Code") { checking = true; Task { show(await Daemon.importT3()); Backend.restart() } }
+                    }
+                    Button("Check again") { Task { await loadProviders() } }
+                    Spacer()
                 }
                 Picker("Check my chats with", selection: $judge) {
                     Text("Off (word matching)").tag("off")
-                    Text("Claude").tag("claude")
-                    Text("Codex").tag("codex")
+                    Text("These accounts").tag("on")
                 }
                 .onChange(of: judge) { v in
                     UserDefaults.standard.set(v, forKey: "judge")
                     Backend.restart()
                     judgeNote = v == "off" ? "Off. Mimetic matches words, which is often wrong." : "The watcher restarted. Chats with a drop get checked within a couple of minutes."
-                }
-                HStack {
-                    Button("Check again") { Task { await loadProviders() } }
-                    Spacer()
                 }
                 if !judgeNote.isEmpty { Text(judgeNote).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
