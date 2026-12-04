@@ -779,16 +779,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         bg.layer?.masksToBounds = true
         let t = NSTextField(labelWithString: "Drag a drop\nonto a chat")
         t.font = .systemFont(ofSize: 11.5, weight: .medium)
-        t.textColor = NSColor.white.withAlphaComponent(0.85)
+        // follows light and dark mode, like the tray's material does
+        t.textColor = .labelColor
         t.maximumNumberOfLines = 2
-        t.frame = NSRect(x: 52, y: 9, width: 118, height: 32)
+        t.frame = NSRect(x: 52, y: 9, width: 90, height: 32)
         bg.addSubview(t)
         hint = t
+        let dash = NSButton(image: NSImage(systemSymbolName: "rectangle.grid.2x2", accessibilityDescription: "Open the dashboard") ?? NSImage(),
+                            target: self, action: #selector(openDashboardFromTray))
+        dash.isBordered = false
+        dash.contentTintColor = .secondaryLabelColor
+        dash.toolTip = "Open the dashboard (⌘D)"
+        dash.frame = NSRect(x: 176 - 32, y: 13, width: 24, height: 24)
+        // stays at the right end as the tray grows to the left
+        dash.autoresizingMask = [.minXMargin]
+        bg.addSubview(dash)
         tray.contentView = bg
         tray.level = .floating
         tray.isMovableByWindowBackground = true
         positionTray()
     }
+
+    @objc func openDashboardFromTray() { openDashboard(nil) }
 
     func positionTray() {
         guard let s = NSScreen.main ?? NSScreen.screens.first else { return }
@@ -813,7 +825,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     func layoutTray() {
         let n = docked.count
         hint?.isHidden = n > 0
-        let w = max(176, 12 + Drop.size + 12 + CGFloat(n) * (Drop.attachedSize + dockGap) + 4)
+        let w = max(176, 12 + Drop.size + 12 + CGFloat(n) * (Drop.attachedSize + dockGap) + 4 + 32)
         guard tray.frame.width != w else { return }
         let f = tray.frame
         tray.setFrame(NSRect(x: f.maxX - w, y: f.minY, width: w, height: f.height), display: true)
