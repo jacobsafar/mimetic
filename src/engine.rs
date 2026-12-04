@@ -547,15 +547,8 @@ impl Engine {
 
     /// Sub-agents a thread started: Claude Code's own ("<id>/agent-…") and T3 Code's.
     pub fn children(&self, id: &str) -> Vec<String> {
-        let mut out: Vec<String> = Vec::new();
-        let prefix = format!("{id}/");
-        if let Ok(ts) = self.ledger.threads() {
-            out.extend(
-                ts.into_iter()
-                    .map(|t| t.id)
-                    .filter(|t| t.starts_with(&prefix)),
-            );
-        }
+        // only the ids: loading every thread's to-dos here made the dashboard quadratic
+        let mut out: Vec<String> = self.ledger.ids_under(id).unwrap_or_default();
         if let Some(me) = self.t3.get(id) {
             out.extend(
                 self.t3
@@ -607,10 +600,10 @@ impl Engine {
             if !self.ledger.prompts(&id)?.is_empty() {
                 continue;
             }
-            let Some(t) = self.ledger.threads()?.into_iter().find(|t| t.id == id) else {
+            let Some((path, h)) = self.ledger.transcript_of(&id)? else {
                 continue;
             };
-            let (Some(path), Some(h)) = (t.transcript, Harness::parse(&t.harness)) else {
+            let Some(h) = Harness::parse(&h) else {
                 continue;
             };
             self.ledger.reread(&id, &path)?;
@@ -638,10 +631,10 @@ impl Engine {
             {
                 continue;
             }
-            let Some(t) = self.ledger.threads()?.into_iter().find(|t| t.id == id) else {
+            let Some((path, h)) = self.ledger.transcript_of(&id)? else {
                 continue;
             };
-            let (Some(path), Some(h)) = (t.transcript, Harness::parse(&t.harness)) else {
+            let Some(h) = Harness::parse(&h) else {
                 continue;
             };
             self.ledger.reread(&id, &path)?;
