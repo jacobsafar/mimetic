@@ -133,7 +133,11 @@ impl Ledger {
              CREATE TABLE IF NOT EXISTS offsets(path TEXT PRIMARY KEY, bytes INTEGER NOT NULL, lines INTEGER NOT NULL);
              CREATE TABLE IF NOT EXISTS watched(thread_id TEXT PRIMARY KEY);
              CREATE TABLE IF NOT EXISTS verdicts(id INTEGER PRIMARY KEY, thread_id TEXT NOT NULL, at TEXT NOT NULL,
-               kind TEXT NOT NULL, detail TEXT NOT NULL);",
+               kind TEXT NOT NULL, detail TEXT NOT NULL);
+             -- the dashboard and the drops ask for each thread's to-dos every couple of seconds
+             CREATE INDEX IF NOT EXISTS todos_thread ON todos(thread_id, id);
+             CREATE INDEX IF NOT EXISTS prompts_thread ON prompts(thread_id, id);
+             CREATE INDEX IF NOT EXISTS verdicts_thread ON verdicts(thread_id, id);",
         )?;
         // added after the first spike; ignore "duplicate column" on databases that have them
         for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
