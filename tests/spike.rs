@@ -1041,3 +1041,65 @@ async fn jev_reads_a_watched_chat_from_the_start_and_counts_the_answer() {
     e.catch_up().await.unwrap();
     assert_eq!(asked.load(Ordering::SeqCst), before);
 }
+
+#[tokio::test]
+async fn a_chat_reached_through_a_symlinked_folder_is_one_chat() {
+    let dir = tempfile::tempdir().unwrap();
+    let real_dir = dir.path().join("claude/projects");
+    std::fs::create_dir_all(&real_dir).unwrap();
+    let link_dir = dir.path().join("claude-other");
+    std::fs::create_dir_all(&link_dir).unwrap();
+    std::os::unix::fs::symlink(&real_dir, link_dir.join("projects")).unwrap();
+    let file = real_dir.join("chat.jsonl");
+    std::fs::copy(fixture("claude.jsonl"), &file).unwrap();
+    let real = std::fs::canonicalize(&file)
+        .unwrap()
+        .to_string_lossy()
+        .to_string();
+    let link = link_dir
+        .join("projects/chat.jsonl")
+        .to_string_lossy()
+        .to_string();
+    let db = dir.path().join("ledger.db");
+    {
+        // what an older Mimetic left behind: the same lines under both paths
+        let mut e = Engine::new(
+            Ledger::open(&db).unwrap(),
+            Extractor::Heuristic,
+            Judge::Heuristic,
+        );
+        e.ingest_file(Harness::Claude, &real).await.unwrap();
+        let c = rusqlite::Connection::open(&db).unwrap();
+        c.execute_batch(&format!(
+            "INSERT INTO prompts(thread_id, text, path, line) SELECT thread_id, text, '{link}', line FROM prompts;
+             INSERT INTO offsets(path, bytes, lines) VALUES('{link}', 10, 1);
+             UPDATE threads SET transcript='{link}';"
+        ))
+        .unwrap();
+    }
+    let e = Engine::new(
+        Ledger::open(&db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    );
+    let c = rusqlite::Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { c.query_row(sql, [], |r| r.get(0)).unwrap() };
+    assert_eq!(
+        count(&format!("SELECT count(*) FROM prompts WHERE path='{link}'")),
+        0
+    );
+    assert_eq!(
+        count(&format!("SELECT count(*) FROM offsets WHERE path='{link}'")),
+        0
+    );
+    let t = &e.ledger.threads().unwrap()[0];
+    assert_eq!(t.transcript.as_deref(), Some(real.as_str()));
+    // a hook naming the link still records the real file
+    e.ledger
+        .upsert_thread(&t.id, "claude", None, Some(&link), None)
+        .unwrap();
+    assert_eq!(
+        e.ledger.threads().unwrap()[0].transcript.as_deref(),
+        Some(real.as_str())
+    );
+}

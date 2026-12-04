@@ -144,7 +144,55 @@ impl Ledger {
         db.execute_batch(
             "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');",
         )?;
-        Ok(Self { db })
+        let l = Self { db };
+        l.one_path_per_file()?;
+        Ok(l)
+    }
+
+    /// A transcript reached through a symlinked folder (`~/.claude-other/projects` pointing at
+    /// `~/.claude/projects`) is one file. Rows recorded under the link's path are folded into the
+    /// real path's, so nothing is read or counted twice.
+    fn one_path_per_file(&self) -> Result<usize> {
+        let paths: Vec<String> = {
+            let mut st = self.db.prepare(
+                "SELECT path FROM prompts UNION SELECT path FROM offsets \
+                 UNION SELECT transcript FROM threads WHERE transcript IS NOT NULL",
+            )?;
+            st.query_map([], |r| r.get(0))?.collect::<Result<_, _>>()?
+        };
+        let mut n = 0;
+        let tx = self.db.unchecked_transaction()?;
+        for p in paths {
+            let Some(real) = real_path(&p).filter(|r| *r != p) else {
+                continue;
+            };
+            n += 1;
+            tx.execute(
+                "UPDATE threads SET transcript=?2 WHERE transcript=?1",
+                params![p, real],
+            )?;
+            // a line recorded under both paths keeps the real one; to-dos follow it
+            tx.execute(
+                "UPDATE todos SET prompt_id=(SELECT r.id FROM prompts r, prompts d \
+                   WHERE d.id=todos.prompt_id AND r.path=?2 AND r.line=d.line) \
+                 WHERE prompt_id IN (SELECT d.id FROM prompts d JOIN prompts r \
+                   ON r.line=d.line AND r.path=?2 WHERE d.path=?1)",
+                params![p, real],
+            )?;
+            tx.execute(
+                "DELETE FROM prompts WHERE path=?1 AND line IN (SELECT line FROM prompts WHERE path=?2)",
+                params![p, real],
+            )?;
+            tx.execute("UPDATE prompts SET path=?2 WHERE path=?1", params![p, real])?;
+            // the real path's read position wins; else the link's becomes the real one's
+            tx.execute(
+                "DELETE FROM offsets WHERE path=?1 AND EXISTS (SELECT 1 FROM offsets WHERE path=?2)",
+                params![p, real],
+            )?;
+            tx.execute("UPDATE offsets SET path=?2 WHERE path=?1", params![p, real])?;
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Name the thread after the first message in it, once. `origin` is "you" or "agent".
@@ -167,6 +215,9 @@ impl Ledger {
         transcript: Option<&str>,
         ts: Option<&str>,
     ) -> Result<()> {
+        // a hook may name the transcript through a symlinked folder; keep the real path
+        let real = transcript.and_then(real_path);
+        let transcript = real.as_deref().or(transcript);
         self.db.execute(
             "INSERT INTO threads(id, harness, cwd, transcript, last_event_at) VALUES(?1,?2,?3,?4,?5)
              ON CONFLICT(id) DO UPDATE SET cwd=COALESCE(?3,cwd), transcript=COALESCE(?4,transcript),
@@ -635,4 +686,11 @@ impl Ledger {
         })?;
         Ok(rows.collect::<Result<_, _>>()?)
     }
+}
+
+/// The file a path really names, with symlinks resolved; None when it can't be resolved.
+fn real_path(p: &str) -> Option<String> {
+    std::fs::canonicalize(p)
+        .ok()
+        .map(|r| r.to_string_lossy().to_string())
 }
