@@ -107,6 +107,7 @@ const TONE={needs_you:"gold",failing:"crimson",speaking:"cobalt",working:"silver
 const SHORT={gold:"Needs you",crimson:"Failing",cobalt:"Speaking",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const WORD={gold:"Needs you",crimson:"Failing",cobalt:"Would speak up as you",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const FB=window.METAL_FB||{};
+const wordOf=t=>{const k=toneOf(t);return k==="cobalt"&&t.spoke?"Spoke up as you":WORD[k]};
 const $=id=>document.getElementById(id);
 const esc=s=>String(s??"").replace(/[&<>"']/g,c=>({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]));
 const orbHTML=t=>`<i class="orb" data-tone="${t}" style="--fb:${FB[t]||"#a9b0b8"}"><canvas></canvas></i>`;
@@ -133,7 +134,7 @@ function syncBeads(){
     if(!b){b=document.createElement("button");b.className="bead";b.dataset.t=t.id;b.innerHTML=orbHTML("silver")+`<span class="tip"></span>`;stage.appendChild(b);beads.set(t.id,b)}
     const tone=toneOf(t),o=b.querySelector(".orb");
     if(o.dataset.tone!==tone){o.dataset.tone=tone;o.style.setProperty("--fb",FB[tone])}
-    b.querySelector(".tip").innerHTML=`${esc(t.title)}<small>${esc(WORD[tone])}</small>`;
+    b.querySelector(".tip").innerHTML=`${esc(t.title)}<small>${esc(wordOf(t))}</small>`;
     b.classList.toggle("sel",t.id===sel);
     b.setAttribute("aria-label",t.title);
   }
@@ -210,10 +211,10 @@ function agentsHTML(t,tone){
   const par=t.parent&&data.all.find(x=>x.id===t.parent);
   const kids=(t.subagents||[]).map(id=>data.all.find(x=>x.id===id)).filter(Boolean);
   const left=x=>x.todos.filter(y=>y.status!=="done").length;
-  const row=x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(toneOf(x))}<b>${esc(x.title)}</b><span>${left(x)?left(x)+" of "+x.todos.length+" left":x.todos.length?"all done":"no asks yet"} · ${esc(WORD[toneOf(x)])}</span></button>`;
+  const row=x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(toneOf(x))}<b>${esc(x.title)}</b><span>${left(x)?left(x)+" of "+x.todos.length+" left":x.todos.length?"all done":"no asks yet"} · ${esc(wordOf(x))}</span></button>`;
   return `<div class="agents">`+
     (par?`<div class="h" style="font-size:11px;color:var(--winm)">Sub-agent of</div>${row(par)}<div class="h" style="font-size:11px;color:var(--winm)">Its to-dos are what that agent asked it to do.</div>`
-        :`<div class="ag">${orbHTML(tone)}<b>${t.origin==="agent"?"Handed off by another agent":"Main thread"}</b><span>${esc(WORD[tone])}</span></div>`)+
+        :`<div class="ag">${orbHTML(tone)}<b>${t.origin==="agent"?"Handed off by another agent":"Main thread"}</b><span>${esc(wordOf(t))}</span></div>`)+
     (kids.length?`<div class="h" style="font-size:11px;color:var(--winm);margin-top:4px">Sub-agents · ${kids.filter(k=>!left(k)&&k.todos.length).length} of ${kids.length} finished what they were asked</div>${kids.map(row).join("")}`:"")+
     `</div>`;
 }
@@ -252,11 +253,12 @@ function renderPanel(){
   }
   const tone=toneOf(t);
   const seen=t.seen.map(s=>`<div class="ev ${s.verdict==="forgotten"?"dim":""}" title="${esc(s.text)}"><span>${esc(time(s.at))} ${esc(s.text)}</span><b class="v ${s.verdict}">${s.verdict}</b></div>`).join("");
-  P.innerHTML=`<div><h5>${esc(t.title)}</h5><div class="meta">${esc(t.app)}${t.project?" · "+esc(t.project):""} · ${t.done} of ${t.todos.length} done · <span class="tw">${esc(WORD[tone])}</span></div></div>
+  P.innerHTML=`<div><h5>${esc(t.title)}</h5><div class="meta">${esc(t.app)}${t.project?" · "+esc(t.project):""} · ${t.done} of ${t.todos.length} done · <span class="tw">${esc(wordOf(t))}</span></div></div>
     <div class="st2">${esc(t.why)} Last activity ${ago(t.last_event_at)}.</div>
     ${agentsHTML(t,tone)}
     ${decisionsHTML(t)}
-    ${t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":t.send?"Says as you when the agent stops":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">${t.send?"Speaking for you is on in this chat.":"Only drafted."}</div></div>`:""}
+    ${t.spoke&&tone==="cobalt"?`<div class="say"><div class="h">Said as you at ${esc(time(t.spoke.at))}</div><p>${esc(t.spoke.detail)}</p><div class="h" style="color:#6b737c">The agent got this as Stop hook feedback, so ${esc(t.app)} shows it as a hook note, not as a message from you.</div></div>`
+    :t.draft&&tone!=="emerald"?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":t.send?"Says as you when the agent stops":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">${t.send?"Speaking for you is on in this chat.":"Only drafted."}</div></div>`:""}
     ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button></div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops, Mimetic sends your next message: the nudge, or your answer to its question. Never for a step that can't be undone.</div>`}
     ${t.todos.length?todosHTML(t):`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
     <details class="seen"${seenOpen?" open":""} id="seen"><summary>${data.mode.triage==="jev"?"What Jev saw":"What Mimetic saw"} <small>${t.seen.length} recent events, newest first</small></summary>${seen||'<div class="ev"><span>Nothing since Mimetic started.</span></div>'}</details>
