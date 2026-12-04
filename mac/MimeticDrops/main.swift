@@ -186,14 +186,18 @@ enum Keys {
         return String(data: d, encoding: .utf8)
     }
 
-    static func set(_ name: String, _ value: String) {
+    /// Save (or, when empty, remove) a key. Returns nil when it worked, else why it didn't.
+    @discardableResult
+    static func set(_ name: String, _ value: String) -> String? {
         let q: [String: Any] = [kSecClass as String: kSecClassGenericPassword, kSecAttrService as String: service, kSecAttrAccount as String: name]
         SecItemDelete(q as CFDictionary)
         let v = value.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !v.isEmpty else { return }
+        guard !v.isEmpty else { return nil }
         var add = q
         add[kSecValueData as String] = Data(v.utf8)
-        SecItemAdd(add as CFDictionary, nil)
+        let status = SecItemAdd(add as CFDictionary, nil)
+        if status == errSecSuccess, get(name) == v { return nil }
+        return (SecCopyErrorMessageString(status, nil) as String?) ?? "Keychain error \(status)"
     }
 }
 
@@ -1523,9 +1527,13 @@ struct SettingsView: View {
                 SecureField("TypeSafe API key: Jev judges every event", text: $typesafe)
                 HStack {
                     Button("Save and restart the watcher") {
-                        Keys.set("ANTHROPIC_API_KEY", anthropic)
-                        Keys.set("TYPESAFE_API_KEY", typesafe)
-                        if Backend.owned || Backend.binary != nil {
+                        // say so when the Keychain refused, instead of looking saved
+                        let failed = [("Anthropic", Keys.set("ANTHROPIC_API_KEY", anthropic)),
+                                      ("TypeSafe", Keys.set("TYPESAFE_API_KEY", typesafe))]
+                            .compactMap { name, err in err.map { "\(name) key not saved: \($0)" } }
+                        if !failed.isEmpty {
+                            note = failed.joined(separator: " ")
+                        } else if Backend.owned || Backend.binary != nil {
                             Backend.restart()
                             note = "Saved. The watcher restarted with your keys."
                         } else {
@@ -1565,10 +1573,31 @@ func registerHotKey() {
     RegisterEventHotKey(UInt32(kVK_ANSI_M), UInt32(cmdKey | optionKey), id, GetApplicationEventTarget(), 0, &hotKeyRef)
 }
 
+/// A menu-bar app has no menu bar of its own, and without one ⌘V, ⌘C, ⌘X and ⌘A do nothing in
+/// text fields (you couldn't paste a key into Settings). The menu is never shown; it only
+/// carries the shortcuts.
+func editMenu() -> NSMenu {
+    let main = NSMenu()
+    let item = NSMenuItem()
+    main.addItem(item)
+    let edit = NSMenu(title: "Edit")
+    edit.addItem(withTitle: "Undo", action: Selector(("undo:")), keyEquivalent: "z")
+    let redo = edit.addItem(withTitle: "Redo", action: Selector(("redo:")), keyEquivalent: "z")
+    redo.keyEquivalentModifierMask = [.command, .shift]
+    edit.addItem(.separator())
+    edit.addItem(withTitle: "Cut", action: #selector(NSText.cut(_:)), keyEquivalent: "x")
+    edit.addItem(withTitle: "Copy", action: #selector(NSText.copy(_:)), keyEquivalent: "c")
+    edit.addItem(withTitle: "Paste", action: #selector(NSText.paste(_:)), keyEquivalent: "v")
+    edit.addItem(withTitle: "Select All", action: #selector(NSText.selectAll(_:)), keyEquivalent: "a")
+    item.submenu = edit
+    return main
+}
+
 // MARK: - Start
 
 let app = NSApplication.shared
 let delegate = AppDelegate()
 app.delegate = delegate
 app.setActivationPolicy(.accessory)
+app.mainMenu = editMenu()
 app.run()
