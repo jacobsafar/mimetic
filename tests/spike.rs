@@ -600,3 +600,51 @@ async fn a_sub_agent_read_before_briefs_counted_is_read_again_once() {
     // the parent you dropped on is never read again this way
     assert_eq!(e.ledger.todos("p-2").unwrap().len(), 1);
 }
+
+#[tokio::test]
+async fn working_rules_already_in_the_ledger_are_cleared_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    {
+        let l = Ledger::open(&db).unwrap();
+        l.add_todo("p/agent-1", None, "Use your OWN build folder")
+            .unwrap();
+        l.add_todo("p/agent-1", None, "Draw the iron tiles")
+            .unwrap();
+        l.add_todo("p/agent-1", None, "Monthly and annual plans")
+            .unwrap();
+        let mine = l
+            .add_todo("p/agent-1", None, "Keep the old header")
+            .unwrap();
+        l.mark_by_you(mine, true).unwrap();
+    }
+    // a ledger from before version 5
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=4")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("p/agent-1")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        left,
+        vec![
+            "Draw the iron tiles",
+            "Monthly and annual plans",
+            "Keep the old header"
+        ]
+    );
+}
+
+fn engine_at(db: &std::path::Path) -> Engine {
+    Engine::new(
+        Ledger::open(db).unwrap(),
+        Extractor::Heuristic,
+        Judge::Heuristic,
+    )
+}

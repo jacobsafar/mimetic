@@ -166,6 +166,16 @@ pub fn heuristic(prompt: &str, existing: &[String]) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     let mut after_ask = false;
     let push = |item: String, out: &mut Vec<String>| {
+        // a parenthesis cut in half by the sentence split
+        let item = if item.matches(')').count() > item.matches('(').count() {
+            item.replacen(
+                ')',
+                "",
+                item.matches(')').count() - item.matches('(').count(),
+            )
+        } else {
+            item
+        };
         let item = capitalize(
             clip_words(&item, 18)
                 .trim_end_matches(['.', '!', ';', ',', ':'])
@@ -480,6 +490,9 @@ fn ask(s: &str) -> Option<String> {
     {
         return None;
     }
+    if is_rule(ask) {
+        return None;
+    }
     if crate::triage::words(ask).is_empty()
         || al.starts_with("do what you")
         || al.starts_with("do whatever")
@@ -487,6 +500,25 @@ fn ask(s: &str) -> Option<String> {
         return None;
     }
     Some(ask.to_string())
+}
+
+/// How to work, not work that gets done: "use your own build folder", "keep both files compiling
+/// at every save", "write only the one file below".
+pub fn is_rule(s: &str) -> bool {
+    let al = s.to_lowercase();
+    al.starts_with("keep ")
+        || al.starts_with("stay ")
+        || [
+            "your own ",
+            "your shell",
+            "absolute path",
+            " at every ",
+            " every time",
+            " only the ",
+            " at all times",
+        ]
+        .iter()
+        .any(|r| format!(" {al} ").contains(r))
 }
 
 /// Text you pasted rather than wrote: tool and git output, an agent's formatted reply, ids.
@@ -606,6 +638,25 @@ mod tests {
             vec![
                 "Migrate the auth tests to vitest, keep coverage >= 85%",
                 "Delete the jest config"
+            ]
+        );
+    }
+
+    #[test]
+    fn working_rules_in_a_brief_are_not_todos() {
+        let brief = "Use your OWN build folder (`-derivedDataPath build/DD-iron`) and your OWN simulator.\n\
+            Use absolute paths, your shell starts elsewhere).\n\
+            Keep both files compiling at every save.\n\
+            Write only the one output file named below.\n\
+            Run your own tests and the snapshot tests you need.\n\
+            Draw the iron and clay tiles for the spawner.\n\
+            Add errand reasons to the errands file (one per errand).";
+        let got = heuristic(brief, &[]);
+        assert_eq!(
+            got,
+            vec![
+                "Draw the iron and clay tiles for the spawner",
+                "Add errand reasons to the errands file (one per errand)"
             ]
         );
     }

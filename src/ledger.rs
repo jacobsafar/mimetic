@@ -155,8 +155,13 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 4 {
+        if v >= 5 {
             return Ok((0, 0));
+        }
+        if v == 4 {
+            let d = self.drop_rules(reextract)?;
+            self.db.execute_batch("PRAGMA user_version=5")?;
+            return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
             let mut st = self.db.prepare(
@@ -226,9 +231,34 @@ impl Ledger {
                 }
             }
         }
-        tx.execute_batch("PRAGMA user_version=4")?;
         tx.commit()?;
+        dropped += self.drop_rules(reextract)?;
+        self.db.execute_batch("PRAGMA user_version=5")?;
         Ok((dropped, reopened))
+    }
+
+    /// Version 5: working rules in an agent's brief ("use your own build folder") are not to-dos.
+    /// What you set by hand stays.
+    fn drop_rules(&self, reextract: bool) -> Result<usize> {
+        if !reextract {
+            return Ok(0);
+        }
+        let rows: Vec<(i64, String, String)> = {
+            let mut st = self.db.prepare("SELECT id, text, evidence FROM todos")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut n = 0;
+        for (id, text, ev) in rows {
+            let by_you = serde_json::from_str::<Vec<Evidence>>(&ev)
+                .unwrap_or_default()
+                .iter()
+                .any(|e| e.note.starts_with(YOU));
+            if !by_you && crate::extract::is_rule(&text) {
+                n += self.db.execute("DELETE FROM todos WHERE id=?1", [id])?;
+            }
+        }
+        Ok(n)
     }
 
     pub fn add_todo(&self, thread: &str, prompt_id: Option<i64>, text: &str) -> Result<i64> {
