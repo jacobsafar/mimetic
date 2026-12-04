@@ -968,3 +968,76 @@ async fn a_todo_that_leans_on_what_came_before_is_said_plainly() {
     let (prompt, _) = e.review_prompt("plain").unwrap().unwrap();
     assert!(!prompt.contains("(the person's message:"), "{prompt}");
 }
+
+/// A stand-in for TypeSafe's endpoint: every event is about to-do 1, and it's the reply that
+/// gives what was asked for. Returns the URL and how many questions it was asked.
+async fn fake_jev() -> (String, std::sync::Arc<std::sync::atomic::AtomicUsize>) {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let asked = std::sync::Arc::new(AtomicUsize::new(0));
+    let n = asked.clone();
+    let app = axum::Router::new().route(
+        "/v1/systemone",
+        axum::routing::post(move |body: axum::Json<serde_json::Value>| {
+            let n = n.clone();
+            async move {
+                n.fetch_add(1, Ordering::SeqCst);
+                let todo = body["questions"]["relevant"]["criteria"]
+                    .as_object()
+                    .and_then(|c| c.keys().find(|k| k.starts_with("todo_")).cloned())
+                    .unwrap_or_else(|| "none".into());
+                let reply = body["state"]["event_kind"] == "assistant_message";
+                axum::Json(serde_json::json!({
+                    "model": "jev-test",
+                    "answers": {
+                        "relevant": {"type": "choice", "choice": todo, "confidence": 0.9},
+                        "proof": {"type": "noul", "noul": 0.1},
+                        "answer": {"type": "noul", "noul": if reply { 0.95 } else { 0.05 }},
+                        "keep": {"type": "choice", "choice": "evidence", "confidence": 0.9}
+                    },
+                    "usage": {"input_tokens": 100, "output_tokens": 0}
+                }))
+            }
+        }),
+    );
+    let l = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let url = format!("http://{}/v1/systemone", l.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(l, app).await.unwrap() });
+    (url, asked)
+}
+
+#[tokio::test]
+async fn jev_reads_a_watched_chat_from_the_start_and_counts_the_answer() {
+    use std::sync::atomic::Ordering;
+    let (url, asked) = fake_jev().await;
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("jev.jsonl");
+    let user = r#"{"type":"user","sessionId":"jev","cwd":"/Users/you/acme/cafe","message":{"role":"user","content":"Give me name ideas for the cafe app"}}"#;
+    let agent = r#"{"type":"assistant","sessionId":"jev","message":{"role":"assistant","content":[{"type":"text","text":"Some names: Bean There, Brew Haven, Cup Club."}]}}"#;
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = Engine::new(
+        Ledger::memory().unwrap(),
+        Extractor::Heuristic,
+        Judge::jev("test-key", &url),
+    );
+    // a chat you haven't attached a drop to never leaves the Mac
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), 0);
+    assert_eq!(e.ledger.todos("jev").unwrap()[0].status, "open");
+
+    // attach it: Jev reads it once from the start, and the reply with the names is the answer
+    e.ledger.set_watched(&["jev".to_string()]).unwrap();
+    e.catch_up().await.unwrap();
+    assert!(asked.load(Ordering::SeqCst) >= 1);
+    let t = &e.ledger.todos("jev").unwrap()[0];
+    assert_eq!(t.status, "done", "{:?}", t.evidence);
+    assert!(
+        t.evidence[0].note.starts_with("answered: Some names"),
+        "{:?}",
+        t.evidence
+    );
+    // only once
+    let before = asked.load(Ordering::SeqCst);
+    e.catch_up().await.unwrap();
+    assert_eq!(asked.load(Ordering::SeqCst), before);
+}

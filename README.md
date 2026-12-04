@@ -59,6 +59,11 @@ and Codex so it hears the moment an agent stops.
   long chat still counts. When you drop on a chat that's already going, the drop asks you
   about anything it can't see proof for. With the judge on, Claude or
   Codex reviews each watched chat after it changes and can also mark an item as not a to-do.
+- **Jev, if you add a TypeSafe key.** With a key in Settings (kept in your Keychain), TypeSafe's
+  Jev decides for every event in the chats you attached a drop to: which to-do it's about, and
+  whether it's proof or the answer you asked for. It reads each attached chat once from the start,
+  many events at once, and keeps up as new lines arrive. Only attached chats are sent to TypeSafe;
+  everything else stays on the Mac. Claude still writes the plain versions and the nudges.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
   a copy. The ledger is a SQLite file at `~/Library/Application Support/mimetic/ledger.db`.
@@ -98,7 +103,7 @@ mimetic reset --yes      # clear the ledger
 | `MIMETIC_JUDGE=claude\|codex` | The AI judge, through that CLI's own sign-in (the app sets this) |
 | `MIMETIC_JUDGE_MODEL` | Model for the judge (default `sonnet` for Claude) |
 | `ANTHROPIC_API_KEY` | Optional: Claude extracts to-dos instead of the rules |
-| `TYPESAFE_API_KEY` | Optional: Jev triages every event |
+| `TYPESAFE_API_KEY` | Optional: Jev decides for every event in the chats you attach a drop to |
 | `MIMETIC_BACKFILL_HOURS` | How far back to read on start (48) |
 | `MIMETIC_DB`, `MIMETIC_PORT`, `MIMETIC_T3_DB` | Where things are |
 
