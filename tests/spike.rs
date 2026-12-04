@@ -1382,6 +1382,48 @@ fn the_dashboard_answers_quickly_with_hundreds_of_chats() {
 }
 
 #[tokio::test]
+async fn the_judge_is_asked_only_at_a_stop_with_something_new() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("judge.jsonl");
+    let src = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    std::fs::write(&p, &src).unwrap();
+    let path = p.to_string_lossy().into_owned();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let id = "5f1c2b7e-claude-sample";
+    // not watched: never
+    assert!(e.due_for_review(id).is_empty());
+    e.ledger.set_watched(&[id.to_string()]).unwrap();
+    assert_eq!(e.due_for_review(id), [id]);
+    // once asked, not again until something happens
+    let (first, _) = e.review_prompt(id).unwrap().unwrap();
+    assert!(first.contains("I'll start with the plans."), "{first}");
+    assert!(e.due_for_review(id).is_empty());
+    let more = r#"{"type": "assistant", "sessionId": "5f1c2b7e-claude-sample", "timestamp": "2026-12-02T09:50:00Z", "message": {"role": "assistant", "content": [{"type": "text", "text": "Opening the pull request now."}]}}"#;
+    std::fs::write(&p, format!("{src}{more}\n")).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    assert_eq!(e.due_for_review(id), [id]);
+    let (next, _) = e.review_prompt(id).unwrap().unwrap();
+    assert!(next.contains("Opening the pull request now."));
+    // a long stretch later, only the new part (and a little before it) is sent again
+    let line = |i: usize| {
+        format!(
+            r#"{{"type": "assistant", "sessionId": "5f1c2b7e-claude-sample", "timestamp": "2026-12-02T10:{:02}:00Z", "message": {{"role": "assistant", "content": [{{"type": "text", "text": "Step {i} of the review fixes."}}]}}}}"#,
+            i % 60
+        )
+    };
+    let lots: String = (0..30).map(|i| line(i) + "\n").collect();
+    std::fs::write(&p, format!("{src}{more}\n{lots}")).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    e.review_prompt(id).unwrap().unwrap();
+    std::fs::write(&p, format!("{src}{more}\n{lots}{}\n", line(30))).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let (later, _) = e.review_prompt(id).unwrap().unwrap();
+    assert!(later.contains("Step 30 of the review fixes."));
+    assert!(!later.contains("I'll start with the plans."), "{later}");
+}
+
+#[tokio::test]
 async fn a_t3_chat_moved_to_another_account_is_still_your_chat() {
     let mut e = engine();
     e.ingest_file(Harness::Claude, &fixture("claude.jsonl"))

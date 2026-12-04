@@ -24,6 +24,16 @@ const CODEX_EVENTS: &[&str] = &[
 
 /// Seconds Claude Code and Codex give Mimetic's hook before stopping it.
 pub const HOOK_TIMEOUT: u64 = 10;
+/// At a stop the hook waits for the judge (one Claude call), so it gets longer.
+pub const STOP_HOOK_TIMEOUT: u64 = 90;
+
+fn timeout_for(event: &str) -> u64 {
+    if event == "Stop" {
+        STOP_HOOK_TIMEOUT
+    } else {
+        HOOK_TIMEOUT
+    }
+}
 
 pub struct Plan {
     pub path: PathBuf,
@@ -131,17 +141,25 @@ pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
             *list = json!([]);
         }
         let arr = list.as_array_mut().unwrap();
-        let present = arr.iter().any(|m| {
-            m.get("hooks").and_then(Value::as_array).is_some_and(|hs| {
-                hs.iter().any(|h| {
-                    h.get("command")
-                        .and_then(Value::as_str)
-                        .is_some_and(|c| c.contains(" hook --harness "))
-                })
-            })
-        });
+        let mut present = false;
+        for m in arr.iter_mut() {
+            let Some(hs) = m.get_mut("hooks").and_then(Value::as_array_mut) else {
+                continue;
+            };
+            for h in hs {
+                let ours = h
+                    .get("command")
+                    .and_then(Value::as_str)
+                    .is_some_and(|c| c.contains(" hook --harness "));
+                if ours {
+                    present = true;
+                    // an older install's timeout is brought up to date
+                    h["timeout"] = json!(timeout_for(ev));
+                }
+            }
+        }
         if !present {
-            arr.push(json!({"hooks": [{"type": "command", "command": command, "timeout": HOOK_TIMEOUT}]}));
+            arr.push(json!({"hooks": [{"type": "command", "command": command, "timeout": timeout_for(ev)}]}));
         }
     }
     cfg
@@ -181,6 +199,22 @@ mod tests {
         assert_eq!(
             paths,
             [".claude/settings.json", ".claude-work/settings.json"]
+        );
+    }
+
+    #[test]
+    fn the_stop_hook_gets_time_for_the_judge_and_older_installs_are_updated() {
+        let cmd = "/Applications/Mimetic.app/mimetic hook --harness claude";
+        let old = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": cmd, "timeout": 10}]}]}});
+        let after = merge(&old, cmd, &["Stop", "UserPromptSubmit"]);
+        assert_eq!(
+            after["hooks"]["Stop"][0]["hooks"][0]["timeout"],
+            STOP_HOOK_TIMEOUT
+        );
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(
+            after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
+            HOOK_TIMEOUT
         );
     }
 
