@@ -1475,3 +1475,29 @@ async fn a_t3_chat_moved_to_another_account_is_still_your_chat() {
         vec!["handoff-sample"]
     );
 }
+
+#[tokio::test]
+async fn a_new_message_after_done_reopens_the_chat_until_the_next_stop() {
+    let mut e = engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("5f1c2b7e-claude-sample.jsonl");
+    let text = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    std::fs::write(&path, &text).unwrap();
+    let path = path.to_str().unwrap().to_string();
+    let id = "5f1c2b7e-claude-sample";
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    for t in e.ledger.todos(id).unwrap() {
+        e.ledger.mark(t.id, "done", None).unwrap();
+    }
+    e.on_stop(id).unwrap();
+    let state = |e: &Engine| mimetic::view::state(e, 9999, true).unwrap().threads[0].state;
+    assert_eq!(state(&e), "done");
+    // you write again, with no new ask in it: the chat is open again
+    let more = r#"{"type": "user", "sessionId": "5f1c2b7e-claude-sample", "timestamp": "2026-12-02T11:00:00Z", "message": {"role": "user", "content": "Looks good. Anything else you'd change before we call it?"}}"#;
+    std::fs::write(&path, format!("{text}{more}\n")).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    assert_ne!(state(&e), "done");
+    // and the agent's next stop checks it again
+    e.on_stop(id).unwrap();
+    assert_eq!(state(&e), "done");
+}

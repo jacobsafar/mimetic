@@ -143,7 +143,11 @@ fn view(
                     .unwrap_or("")
             ),
         )
-    } else if t.todos.iter().any(|x| x.status != "dropped") && open.is_empty() || t.state == "done"
+    } else if t.state == "done"
+        // you wrote again after it was done ("working" until the agent's next stop): it's open
+        || (t.todos.iter().any(|x| x.status != "dropped")
+            && open.is_empty()
+            && t.state != "working")
     {
         ("done", "Every to-do has proof.".to_string())
     } else if last_failed && idle > 60 {
