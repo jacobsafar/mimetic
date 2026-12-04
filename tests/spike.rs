@@ -67,7 +67,7 @@ async fn codex_rollout_is_read_and_env_context_is_ignored() {
         .unwrap();
     let t = &e.ledger.threads().unwrap()[0];
     assert_eq!(t.id, "019a-codex-sample");
-    assert_eq!(t.cwd.as_deref(), Some("/Users/you/acme/api"));
+    assert_eq!(t.cwd.as_deref(), Some("/Users/you/acme/swing-api"));
     let texts: Vec<&str> = t.todos.iter().map(|x| x.text.as_str()).collect();
     assert_eq!(
         texts,
@@ -126,7 +126,7 @@ async fn stop_hook_payload_triggers_a_verdict() {
 async fn relayed_agent_briefs_are_not_your_todos() {
     let dir = tempfile::tempdir().unwrap();
     let p = dir.path().join("sub.jsonl");
-    let brief = "[T3 Code: the agent in T3 thread Garden Grows sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
+    let brief = "[T3 Code: the agent in T3 thread Sprout Game sent this message, not the user.] Draw the sprout tiles. Do NOT commit. Stash your work, then reset.";
     let line = serde_json::json!({"type":"user","sessionId":"sub-1","cwd":"/Users/you/.t3/scratch/x","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":brief}});
     std::fs::write(&p, line.to_string() + "\n").unwrap();
     let mut e = engine();

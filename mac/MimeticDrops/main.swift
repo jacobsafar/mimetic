@@ -25,6 +25,7 @@ struct ThreadInfo: Decodable {
 struct StateResp: Decodable { let threads: [ThreadInfo] }
 struct Candidate: Decodable { let id: String; let title: String; let app: String; let state: String; let score: Double }
 struct MatchResp: Decodable { let candidates: [Candidate] }
+struct ProviderStatus: Decodable { let installed: Bool; let signed_in: Bool; let login: String; let path: String? }
 
 enum Daemon {
     static let session: URLSession = {
@@ -49,6 +50,20 @@ enum Daemon {
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
         req.httpBody = try? JSONSerialization.data(withJSONObject: ["ids": ids])
         _ = try? await session.data(for: req)
+    }
+
+    static func providers() async -> [String: ProviderStatus] {
+        guard let u = URL(string: "\(base)/api/providers") else { return [:] }
+        var req = URLRequest(url: u)
+        req.timeoutInterval = 20
+        guard let (d, _) = try? await session.data(for: req),
+              let o = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return [:] }
+        var out: [String: ProviderStatus] = [:]
+        for k in ["claude", "codex"] {
+            if let v = o[k], let data = try? JSONSerialization.data(withJSONObject: v),
+               let st = try? JSONDecoder().decode(ProviderStatus.self, from: data) { out[k] = st }
+        }
+        return out
     }
 
     static func match(title: String, app: String, texts: [String]) async -> [Candidate]? {
@@ -95,6 +110,8 @@ enum Backend {
         p.arguments = ["daemon"]
         var env = ProcessInfo.processInfo.environment
         for k in Keys.names { if let v = Keys.get(k), !v.isEmpty { env[k] = v } }
+        // the AI judge runs through your own Claude Code or Codex sign-in
+        if let j = UserDefaults.standard.string(forKey: "judge"), j != "off" { env["MIMETIC_JUDGE"] = j }
         p.environment = env
         if !FileManager.default.fileExists(atPath: log.path) { FileManager.default.createFile(atPath: log.path, contents: nil) }
         if let h = try? FileHandle(forWritingTo: log) {
@@ -263,7 +280,8 @@ final class DropView: NSView {
 
     override func draw(_ dirtyRect: NSRect) {
         guard let ctx = NSGraphicsContext.current?.cgContext else { return }
-        let r = bounds.insetBy(dx: 4, dy: 4)
+        let inset: CGFloat = bounds.width < 24 ? 2.5 : 4
+        let r = bounds.insetBy(dx: inset, dy: inset)
         if metalReady {
             if thinking {
                 ctx.setStrokeColor(NSColor.white.withAlphaComponent(0.35 + 0.25 * sin(phase * 2)).cgColor)
@@ -441,6 +459,92 @@ func chatText(pid: pid_t, at p: CGPoint) -> (String, [String]) {
 
 // MARK: - Drops
 
+func axFrame(_ el: AXUIElement) -> CGRect? {
+    guard let pv = ax(el, kAXPositionAttribute), let sv = ax(el, kAXSizeAttribute),
+          CFGetTypeID(pv) == AXValueGetTypeID(), CFGetTypeID(sv) == AXValueGetTypeID() else { return nil }
+    var p = CGPoint.zero
+    var s = CGSize.zero
+    AXValueGetValue(pv as! AXValue, .cgPoint, &p)
+    AXValueGetValue(sv as! AXValue, .cgSize, &s)
+    return CGRect(origin: p, size: s)
+}
+
+let rowRoles: Set<String> = ["AXRow", "AXCell", "AXLink", "AXButton", "AXGroup", "AXListItem", "AXMenuItem", "AXRadioButton"]
+
+/// Shaped like a row in a chat list: a link, button or group about one line tall.
+func isRow(_ el: AXUIElement) -> Bool {
+    guard rowRoles.contains(axText(el, kAXRoleAttribute) ?? ""), let f = axFrame(el) else { return false }
+    return f.height >= 18 && f.height <= 90 && f.width >= 100
+}
+
+/// The first text inside an element, looked for breadth-first.
+func rowText(_ el: AXUIElement) -> String {
+    var queue = [el]
+    var n = 0
+    while !queue.isEmpty && n < 60 {
+        let e = queue.removeFirst()
+        n += 1
+        for a in [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute] {
+            if let s = axText(e, a)?.trimmingCharacters(in: .whitespacesAndNewlines), s.count > 2 { return String(s.prefix(200)) }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return ""
+}
+
+/// The chat row under a point, with its text.
+func rowAt(pid: pid_t, _ p: CGPoint) -> (AXUIElement, String)? {
+    let app = AXUIElementCreateApplication(pid)
+    var hit: AXUIElement?
+    guard AXUIElementCopyElementAtPosition(app, Float(p.x), Float(p.y), &hit) == .success, var cur = hit else { return nil }
+    for _ in 0..<12 {
+        if axText(cur, kAXRoleAttribute) == kAXWindowRole { return nil }
+        if isRow(cur) {
+            let t = rowText(cur)
+            if !t.isEmpty { return (cur, t) }
+        }
+        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
+        cur = parent as! AXUIElement
+    }
+    return nil
+}
+
+/// The scrolling list a row lives in; when the row's middle leaves it, the row is out of sight.
+func clipOf(_ el: AXUIElement) -> AXUIElement? {
+    var cur = el
+    for _ in 0..<20 {
+        guard let parent = ax(cur, kAXParentAttribute) else { return nil }
+        cur = parent as! AXUIElement
+        let role = axText(cur, kAXRoleAttribute) ?? ""
+        if role == kAXWindowRole { return nil }
+        if ["AXScrollArea", "AXList", "AXOutline", "AXTable"].contains(role) { return cur }
+    }
+    return nil
+}
+
+/// Find a row again by its text, after the app rebuilt its list (scrolling, switching chats).
+func findRow(pid: pid_t, text: String) -> AXUIElement? {
+    guard !text.isEmpty else { return nil }
+    let app = AXUIElementCreateApplication(pid)
+    AXUIElementSetAttributeValue(app, "AXManualAccessibility" as CFString, kCFBooleanTrue)
+    var queue = (ax(app, kAXWindowsAttribute) as? [AXUIElement]) ?? []
+    var n = 0
+    while !queue.isEmpty && n < 4000 {
+        let e = queue.removeFirst()
+        n += 1
+        if [kAXValueAttribute, kAXTitleAttribute, kAXDescriptionAttribute].contains(where: { axText(e, $0)?.trimmingCharacters(in: .whitespacesAndNewlines) == text }) {
+            var cur = e
+            for _ in 0..<12 {
+                if isRow(cur) && rowText(cur) == text { return cur }
+                guard let parent = ax(cur, kAXParentAttribute) else { break }
+                cur = parent as! AXUIElement
+            }
+        }
+        if let kids = ax(e, kAXChildrenAttribute) as? [AXUIElement] { queue.append(contentsOf: kids) }
+    }
+    return nil
+}
+
 struct Attachment: Codable {
     var threadId: String
     var title: String
@@ -450,10 +554,20 @@ struct Attachment: Codable {
     /// where the drop sits, from the window's top-left corner
     var dx: CGFloat
     var dy: CGFloat
+    /// the chat row the drop sits on (its visible text), so it follows the row when you scroll
+    var anchorText: String? = nil
+    /// where the drop sits, from the row's top-left corner
+    var ax: CGFloat? = nil
+    var ay: CGFloat? = nil
 }
 
 final class Drop {
     static let size: CGFloat = 30
+    /// smaller once it sits on a chat
+    static let attachedSize: CGFloat = 20
+    var anchor: AXUIElement?
+    var clip: AXUIElement?
+    var lastFind = Date.distantPast
     let panel = FloatPanel(size: NSSize(width: Drop.size, height: Drop.size))
     let view = DropView(frame: NSRect(x: 0, y: 0, width: Drop.size, height: Drop.size))
     var attachment: Attachment?
@@ -470,10 +584,18 @@ final class Drop {
         let box = NSView(frame: frame)
         box.addSubview(metal)
         box.addSubview(view)
+        for v in [box, metal, view] as [NSView] { v.autoresizingMask = [.width, .height] }
         panel.contentView = box
         metal.load(URLRequest(url: URL(string: "\(base)/drop.html#silver")!))
         view.onTone = { [weak self] t in self?.showTone(t) }
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.2) { [weak self] in self?.showTone(self?.view.tone ?? .silver) }
+    }
+
+    func setSize(_ s: CGFloat) {
+        guard panel.frame.width != s else { return }
+        let c = NSPoint(x: panel.frame.midX, y: panel.frame.midY)
+        panel.setFrame(NSRect(x: c.x - s / 2, y: c.y - s / 2, width: s, height: s), display: true)
+        view.needsDisplay = true
     }
 
     /// The metal page draws the drop; if the watcher isn't up yet the plain drawing stays.
@@ -714,6 +836,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             // just moved along the same chat
             a.dx = p.x - w.bounds.minX
             a.dy = p.y - w.bounds.minY
+            pin(d, &a, pid: w.pid, at: p)
             d.attachment = a
             save()
             return
@@ -785,8 +908,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Tie the drop to the chat row under it, if there is one (needs Accessibility).
+    func pin(_ d: Drop, _ a: inout Attachment, pid: pid_t, at p: CGPoint) {
+        d.anchor = nil
+        d.clip = nil
+        a.anchorText = nil
+        a.ax = nil
+        a.ay = nil
+        guard AXIsProcessTrusted(), let (row, text) = rowAt(pid: pid, p), let f = axFrame(row) else { return }
+        d.anchor = row
+        d.clip = clipOf(row)
+        a.anchorText = text
+        a.ax = p.x - f.minX
+        a.ay = p.y - f.minY
+    }
+
     func attach(_ d: Drop, _ id: String, _ title: String, _ w: Win, _ p: CGPoint) {
-        d.attachment = Attachment(threadId: id, title: title, owner: w.owner, pid: w.pid, window: w.number, dx: p.x - w.bounds.minX, dy: p.y - w.bounds.minY)
+        var a = Attachment(threadId: id, title: title, owner: w.owner, pid: w.pid, window: w.number, dx: p.x - w.bounds.minX, dy: p.y - w.bounds.minY)
+        pin(d, &a, pid: w.pid, at: p)
+        d.attachment = a
+        d.setSize(Drop.attachedSize)
         d.view.tone = Tone.of(threads[id]?.state)
         save()
         let (t, s) = describe(d)
@@ -876,14 +1017,33 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 d.panel.orderOut(nil)
                 continue
             }
-            let p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
+            var p = CGPoint(x: w.bounds.minX + min(a.dx, w.bounds.width - 6), y: w.bounds.minY + min(a.dy, w.bounds.height - 6))
+            // on a chat row: follow the row, and hide while it's scrolled out of sight
+            if a.anchorText != nil, AXIsProcessTrusted() {
+                if d.anchor == nil, Date().timeIntervalSince(d.lastFind) > 1.5 {
+                    d.lastFind = Date()
+                    if let row = findRow(pid: a.pid, text: a.anchorText ?? "") { d.anchor = row; d.clip = clipOf(row) }
+                }
+                guard let row = d.anchor, let f = axFrame(row), f.width > 0, f.height > 0 else {
+                    d.anchor = nil
+                    d.panel.orderOut(nil)
+                    continue
+                }
+                let mid = CGPoint(x: f.midX, y: f.midY)
+                if !w.bounds.contains(mid) || (d.clip.flatMap(axFrame).map { !$0.contains(mid) } ?? false) {
+                    d.panel.orderOut(nil)
+                    continue
+                }
+                p = CGPoint(x: f.minX + min(a.ax ?? f.width - 14, f.width - 4), y: f.minY + min(a.ay ?? f.height / 2, f.height - 4))
+            }
             // only when that chat is the window you'd see at that spot
             guard topWindow(at: p, in: wins)?.number == w.number else {
                 d.panel.orderOut(nil)
                 continue
             }
             let c = toCocoa(p)
-            d.panel.setFrameOrigin(NSPoint(x: c.x - Drop.size / 2, y: c.y - Drop.size / 2))
+            let half = d.panel.frame.width / 2
+            d.panel.setFrameOrigin(NSPoint(x: c.x - half, y: c.y - half))
             d.panel.orderFrontRegardless()
         }
         if on { tray.orderFrontRegardless() } else { tray.orderOut(nil) }
@@ -949,6 +1109,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let d = Drop(dispenser: false)
             d.attachment = a
             d.view.tone = .dull
+            d.setSize(Drop.attachedSize)
             wire(d)
             drops.append(d)
         }
@@ -1022,6 +1183,31 @@ struct SettingsView: View {
     @State private var atLogin = SMAppService.mainApp.status == .enabled
     @State private var note = ""
     @State private var hooksNote = ""
+    @State private var judge = UserDefaults.standard.string(forKey: "judge") ?? "off"
+    @State private var judgeNote = ""
+    @State private var providers: [String: ProviderStatus] = [:]
+    @State private var checking = true
+
+    func loadProviders() async {
+        checking = true
+        providers = await Daemon.providers()
+        checking = false
+    }
+
+    /// Opens Terminal on the provider's own login (claude auth login / codex login), the same
+    /// way T3 Code has you sign in. Mimetic never sees the password or token.
+    func signIn(_ k: String, _ st: ProviderStatus) {
+        let dir = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("mimetic")
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let f = dir.appendingPathComponent("sign-in-\(k).command")
+        let bin = st.path.map { "'\($0)'" } ?? k
+        let args = k == "claude" ? "auth login" : "login"
+        let script = "#!/bin/zsh -l\n\(bin) \(args)\necho\necho 'Done. Close this window and click Check again in Mimetic.'\n"
+        try? script.write(to: f, atomically: true, encoding: .utf8)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: f.path)
+        NSWorkspace.shared.open(f)
+        judgeNote = "Finish signing in in the Terminal window, then click Check again."
+    }
 
     var inApplications: Bool {
         let p = Bundle.main.bundlePath
@@ -1046,6 +1232,42 @@ struct SettingsView: View {
                     Spacer()
                 }
                 if !hooksNote.isEmpty { Text(hooksNote).font(.caption).textSelection(.enabled).fixedSize(horizontal: false, vertical: true) }
+            }
+            Section(header: Text("AI judge: sign in like T3 Code")) {
+                Text("Mimetic asks Claude Code or Codex whether each to-do is really done, using the sign-in you already have there. No keys or passwords go to Mimetic.")
+                    .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                ForEach(["claude", "codex"], id: \.self) { k in
+                    HStack {
+                        Text(k == "claude" ? "Claude (Claude Code)" : "ChatGPT (Codex)")
+                        Spacer()
+                        if let st = providers[k] {
+                            if st.signed_in {
+                                Label("Signed in", systemImage: "checkmark.circle.fill").foregroundColor(.green).font(.callout)
+                            } else if st.installed {
+                                Button("Sign in…") { signIn(k, st) }
+                            } else {
+                                Button("Install…") { NSWorkspace.shared.open(URL(string: k == "claude" ? "https://code.claude.com/docs/en/setup" : "https://github.com/openai/codex")!) }
+                            }
+                        } else {
+                            Text(checking ? "Checking…" : "Start the watcher first").font(.caption).foregroundColor(.secondary)
+                        }
+                    }
+                }
+                Picker("Check my chats with", selection: $judge) {
+                    Text("Off (word matching)").tag("off")
+                    Text("Claude").tag("claude")
+                    Text("Codex").tag("codex")
+                }
+                .onChange(of: judge) { v in
+                    UserDefaults.standard.set(v, forKey: "judge")
+                    Backend.restart()
+                    judgeNote = v == "off" ? "Off. Mimetic matches words, which is often wrong." : "The watcher restarted. Chats with a drop get checked within a couple of minutes."
+                }
+                HStack {
+                    Button("Check again") { Task { await loadProviders() } }
+                    Spacer()
+                }
+                if !judgeNote.isEmpty { Text(judgeNote).font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true) }
             }
             Section(header: Text("Keys (optional, saved in your Keychain)")) {
                 SecureField("Anthropic API key: better to-dos", text: $anthropic)
@@ -1074,6 +1296,7 @@ struct SettingsView: View {
             }
         }
         .formStyle(.grouped)
+        .task { await loadProviders() }
         .frame(width: 460)
         .fixedSize(horizontal: false, vertical: true)
     }

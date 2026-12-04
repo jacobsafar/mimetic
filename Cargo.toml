@@ -2,6 +2,10 @@
 name = "mimetic"
 version = "0.1.0"
 edition = "2024"
+description = "An overwatcher for AI coding threads: to-dos from your own words, checked off only with proof."
+license = "MIT"
+repository = "https://github.com/jacobsafar/mimetic"
+readme = "README.md"
 
 [dependencies]
 anyhow = "1.0.105"
