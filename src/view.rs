@@ -40,6 +40,9 @@ pub struct ThreadView {
     pub todos: Vec<Todo>,
     pub done: usize,
     pub draft: Option<String>,
+    /// what Mimetic said as you at the agent's last stop, when it did. It reaches the agent as
+    /// Stop hook feedback, which T3 Code and Claude Code don't show as a message from you.
+    pub spoke: Option<Verdict>,
     pub verdicts: Vec<Verdict>,
     pub seen: Vec<Seen>,
     /// the thread that started this one, when it's a sub-agent
@@ -119,6 +122,14 @@ fn view(
         .iter()
         .find(|s| s.kind == "tool_result")
         .is_some_and(|s| s.verdict == "failed");
+    // the last time Mimetic spoke as you, unless a later stop only drafted
+    let spoke = t
+        .verdicts
+        .iter()
+        .rev()
+        .find(|v| v.kind == "nudged" || v.kind == "would_nudge")
+        .filter(|v| v.kind == "nudged")
+        .cloned();
     let (state, why) = if t.state == "needs_you" {
         (
             "needs_you",
@@ -144,9 +155,14 @@ fn view(
         (
             "speaking",
             format!(
-                "The agent stopped with {} to-do{} open. Mimetic would speak up.",
+                "The agent stopped with {} to-do{} open. {}",
                 open.len(),
-                if open.len() == 1 { "" } else { "s" }
+                if open.len() == 1 { "" } else { "s" },
+                if spoke.is_some() {
+                    "Mimetic spoke up as you, and the agent got it as Stop hook feedback (your chat shows it as a hook note, not as your message)."
+                } else {
+                    "Mimetic would speak up."
+                }
             ),
         )
     } else if idle <= 600 {
@@ -211,6 +227,7 @@ fn view(
         } else {
             Some(draft_for(&open))
         },
+        spoke,
         verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
         id: t.id,
         title,
