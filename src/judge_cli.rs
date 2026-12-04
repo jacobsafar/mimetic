@@ -118,6 +118,7 @@ pub async fn status() -> Value {
         if let Some(o) = v.as_object_mut() {
             o.insert("installed".into(), json!(bin.is_some()));
             o.insert("signed_in".into(), json!(signed_in));
+            o.insert("hooked".into(), json!(a.hooked()));
             o.insert(
                 "path".into(),
                 json!(bin.map(|b| b.to_string_lossy().to_string())),
