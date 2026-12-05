@@ -122,13 +122,15 @@ fn view(
         .iter()
         .find(|s| s.kind == "tool_result")
         .is_some_and(|s| s.verdict == "failed");
-    // the last time Mimetic spoke as you, unless a later stop only drafted
+    // the last time Mimetic spoke as you, unless a later stop only drafted, you wrote since
+    // ("working" until the agent's next stop) or the agent now waits on you
     let spoke = t
         .verdicts
         .iter()
         .rev()
         .find(|v| v.kind == "nudged" || v.kind == "would_nudge")
         .filter(|v| v.kind == "nudged")
+        .filter(|_| t.state != "working" && t.state != "needs_you")
         .cloned();
     let (state, why) = if t.state == "needs_you" {
         (

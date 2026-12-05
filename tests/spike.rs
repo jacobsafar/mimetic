@@ -1192,7 +1192,11 @@ async fn a_nudge_is_sent_only_into_a_chat_you_switched_sending_on_for() {
     assert!(n.send);
     let reply = n.hook_reply().unwrap();
     assert_eq!(reply["decision"], "block");
-    assert_eq!(reply["reason"], n.draft.as_str());
+    // it says it's from Mimetic: the chat shows it as a hook note, not as your message
+    assert_eq!(
+        reply["reason"],
+        format!("{}\n{}", mimetic::engine::SENT_MARK, n.draft)
+    );
     let kinds: Vec<String> = e.ledger.threads().unwrap()[0]
         .verdicts
         .iter()
@@ -1550,5 +1554,32 @@ async fn mimetics_own_nudge_coming_back_is_not_your_words() {
             .unwrap()
             .iter()
             .all(|p| !p.contains("Stop hook"))
+    );
+}
+
+#[tokio::test]
+async fn mimetics_own_nudge_with_its_mark_is_not_your_words() {
+    // a harness that hands the Stop hook's reply back without "Stop hook feedback:" in front
+    let mut e = engine();
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("5f1c2b7e-claude-sample.jsonl");
+    let text = std::fs::read_to_string(fixture("claude.jsonl")).unwrap();
+    let body = format!(
+        "{}\nplease also add a dark mode toggle to settings",
+        mimetic::engine::SENT_MARK
+    );
+    let echo = serde_json::json!({"type":"user","sessionId":"5f1c2b7e-claude-sample","timestamp":"2026-12-02T11:00:00Z","message":{"role":"user","content":body}});
+    std::fs::write(&path, format!("{text}{echo}\n")).unwrap();
+    e.ingest_file(Harness::Claude, path.to_str().unwrap())
+        .await
+        .unwrap();
+    let id = "5f1c2b7e-claude-sample";
+    assert!(
+        e.ledger
+            .prompts(id)
+            .unwrap()
+            .iter()
+            .all(|p| !p.contains(mimetic::engine::SENT_MARK)),
+        "Mimetic's own message was read as yours"
     );
 }

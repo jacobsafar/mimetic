@@ -154,12 +154,18 @@ pub struct Nudge {
     pub send: bool,
 }
 
+/// The first line of everything Mimetic sends into a chat. The agent gets it as Stop hook
+/// feedback, which T3 Code and Claude Code show as a hook note, not as a message from you, so
+/// the line says who it's from.
+pub const SENT_MARK: &str = "[Mimetic, speaking for you]";
+
 impl Nudge {
     /// What the Stop hook prints so Claude Code or Codex keeps going with the nudge as its next
     /// instruction. None when the nudge is only a draft.
     pub fn hook_reply(&self) -> Option<Value> {
-        self.send
-            .then(|| serde_json::json!({"decision": "block", "reason": self.draft}))
+        self.send.then(|| {
+            serde_json::json!({"decision": "block", "reason": format!("{SENT_MARK}\n{}", self.draft)})
+        })
     }
 }
 
