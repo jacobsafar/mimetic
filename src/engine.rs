@@ -512,14 +512,15 @@ impl Engine {
         }
         let draft = draft_for(&open);
         self.ledger.set_state(thread, "would_nudge")?;
-        // say it once; the same nudge again with nothing changed is noise
+        // say it once; the same asks again with nothing changed is noise (the judge rewording
+        // what it sees isn't a change)
         let last = self
             .ledger
             .verdicts(thread)?
             .into_iter()
             .rev()
             .find(|v| v.kind == "would_nudge");
-        if last.is_some_and(|v| v.detail == draft) {
+        if last.is_some_and(|v| asks_in(&v.detail) == asks_in(&draft)) {
             return Ok(None);
         }
         self.ledger.verdict(thread, "would_nudge", &draft)?;
@@ -1228,44 +1229,107 @@ fn carry_on(q: &crate::decide::Question) -> bool {
         && !crate::decide::cannot_undo(&q.text)
 }
 
-/// What Mimetic would say as you about the open to-dos. Names at most three, so it reads like a
-/// person and not a checklist dump.
+/// What Mimetic would say as you about the open to-dos: every one, each with everything the
+/// agent needs to know which ask it is and where it stands, so nothing is left to "and 2 more".
 pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
     // lead with the most specific asks; they're the ones the agent can act on
     let mut remaining = remaining.to_vec();
     remaining.sort_by_key(|t| std::cmp::Reverse(crate::triage::words(&t.text).len().min(4)));
-    // each item with what I said around it, so the agent knows exactly which ask it is
-    let item = |t: &crate::ledger::Todo| {
-        let what = lower_first(t.plain.as_deref().unwrap_or(&t.text));
-        match (&t.context, &t.plain) {
-            (Some(c), _) => format!("{what} (I said: \"{c}\")"),
-            (None, Some(_)) => format!("{what} (I said: \"{}\")", t.text),
-            (None, None) => what,
+    // past this much, the rest are named without the extras, so the reply stays readable
+    const ROOM: usize = 8000;
+    let mut used = 0;
+    let mut quoted: Vec<String> = Vec::new();
+    let mut item = |t: &crate::ledger::Todo, indent: &str| {
+        let mut s = lower_first(t.plain.as_deref().unwrap_or(&t.text));
+        // what I said around it, in full, when it says more than the to-do (once: bullets of one
+        // message share their lead-in line)
+        let said = match (&t.context, &t.plain) {
+            (Some(c), _) => Some(c.clone()),
+            (None, Some(_)) => Some(t.text.clone()),
+            (None, None) => None,
+        };
+        // only the asks and your words count against the room, so what Mimetic sees (which
+        // changes as the judge rewords it) never changes which asks are quoted
+        if let Some(c) = said.filter(|c| !quoted.contains(c)) {
+            let line = format!("\n{indent}I said: \"{c}\"");
+            if used + s.len() + line.len() <= ROOM {
+                s.push_str(&line);
+                quoted.push(c);
+            }
         }
+        used += s.len();
+        if let Some(w) = where_it_stands(t) {
+            s.push_str(&format!("\n{indent}{SEE}{}", crate::model::clip(&w, 240)));
+        }
+        s
     };
-    let more = remaining.len().saturating_sub(3);
     // asked, not told: Mimetic may have missed the proof
     match remaining.len() {
         0 => String::new(),
         1 => format!(
             "did this get done? {}\nif not, can you finish it?",
-            item(&remaining[0])
+            item(&remaining[0], "")
         ),
         _ => {
             let mut s = String::from("did these get done?\n");
-            for t in remaining.iter().take(3) {
-                s.push_str(&format!("- {}\n", item(t)));
-            }
-            if more > 0 {
-                s.push_str(&format!(
-                    "- and {} more from my messages\n",
-                    count_word(more)
-                ));
+            for t in &remaining {
+                s.push_str(&format!("- {}\n", item(t, "  ")));
             }
             s.push_str("if not, can you finish them?");
             s
         }
     }
+}
+
+const SEE: &str = "what I see: ";
+
+/// A nudge without its "what I see" lines: the asks themselves, to tell whether it says anything
+/// new.
+pub fn asks_in(draft: &str) -> String {
+    draft
+        .lines()
+        .filter(|l| !l.trim_start().starts_with(SEE))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Why an open to-do isn't checked off yet, from what Mimetic saw: the judge's reason, or the
+/// agent's own claim that still lacks proof. None when nothing about it was seen.
+fn where_it_stands(t: &crate::ledger::Todo) -> Option<String> {
+    let last = t.evidence.last()?;
+    if t.by_you() {
+        return Some("I marked it not done".into());
+    }
+    let claim = last.note.strip_prefix("claimed: ")?;
+    if let Some(why) = judges_reason(claim) {
+        // one line, so it reads as one "what I see"
+        return Some(why.split_whitespace().collect::<Vec<_>>().join(" "));
+    }
+    let said = claim.split_whitespace().collect::<Vec<_>>().join(" ");
+    Some(format!(
+        "you said it's done (\"{}\"), but I don't see proof yet",
+        crate::model::clip(&said, 200)
+    ))
+}
+
+/// The judge's own claim note is "<claude|codex>: <why> (L<line>: <the line it cites>)"; anything
+/// else is the agent's words.
+fn judges_reason(claim: &str) -> Option<&str> {
+    let rest = claim
+        .strip_prefix("claude: ")
+        .or_else(|| claim.strip_prefix("codex: "))?;
+    // the first " (L<digits>: ": the cited line may hold parentheses of its own
+    let mut from = 0;
+    while let Some(i) = rest[from..].find(" (L") {
+        let at = from + i;
+        let tail = &rest[at + 3..];
+        let digits = tail.chars().take_while(char::is_ascii_digit).count();
+        if digits > 0 && tail[digits..].starts_with(": ") {
+            return Some(rest[..at].trim());
+        }
+        from = at + 3;
+    }
+    None
 }
 
 /// A thread's name: the first line of its first message, cut to a few words.
@@ -1309,15 +1373,6 @@ fn lower_first(s: &str) -> String {
         Some(f) => f.to_string() + c.as_str(),
         None => String::new(),
     }
-}
-
-fn count_word(n: usize) -> String {
-    [
-        "zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine",
-    ]
-    .get(n)
-    .map(|s| s.to_string())
-    .unwrap_or(n.to_string())
 }
 
 /// Kinds and verdicts read back from the ledger, as the static names the engine uses.

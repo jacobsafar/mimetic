@@ -60,8 +60,9 @@ pub fn context_of(prompt: &str, todo: &str) -> Option<String> {
     if ctx.chars().count() < todo.chars().count() + 12 {
         return None;
     }
-    let mut out: String = ctx.chars().take(240).collect();
-    if ctx.chars().count() > 240 {
+    // the whole line, so a nudge can quote you in full; only a runaway line is cut
+    let mut out: String = ctx.chars().take(1000).collect();
+    if ctx.chars().count() > 1000 {
         out.push('…');
     }
     Some(out)
