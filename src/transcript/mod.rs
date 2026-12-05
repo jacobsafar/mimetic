@@ -66,6 +66,7 @@ pub fn is_injected(text: &str) -> bool {
         // a Stop hook's reply (Mimetic's own nudge, said as you) comes back in the user's seat
         || t.starts_with("Stop hook feedback:")
         || t.starts_with("Stop hook blocking error")
+        || t.starts_with(crate::engine::SENT_MARK)
 }
 
 /// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs

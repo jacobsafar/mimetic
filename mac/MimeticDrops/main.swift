@@ -40,6 +40,31 @@ struct ThreadInfo: Decodable {
     let send: Bool?
     /// answers Mimetic gave (or would give) when the agent stopped to ask, newest first
     let decisions: [Decision]?
+    /// what Mimetic last said as you in this chat. The agent gets it as Stop hook feedback,
+    /// which the chat shows as a hook note, so the drop says it too.
+    let spoke: Spoken?
+}
+struct Spoken: Decodable { let at: String; let detail: String }
+
+/// "just now", "5 min ago", "3 h ago", "2 d ago"
+func ago(_ iso: String) -> String {
+    let f = ISO8601DateFormatter()
+    f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+    guard let d = f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return "" }
+    let s = Int(Date().timeIntervalSince(d))
+    if s < 60 { return "just now" }
+    if s < 3600 { return "\(s / 60) min ago" }
+    if s < 86400 { return "\(s / 3600) h ago" }
+    return "\(s / 86400) d ago"
+}
+
+/// The first line of what Mimetic said, for a one-line label.
+func gist(_ s: String) -> String {
+    let lines = s.split(separator: "\n").map { $0.trimmingCharacters(in: .whitespaces) }.filter { !$0.isEmpty }
+    guard let first = lines.first else { return "" }
+    // "did these get done?" alone says little: name the first to-do too
+    if lines.count > 1, first.hasSuffix("?") { return "\(first) \(lines[1])" }
+    return first
 }
 struct Decision: Decodable {
     let question: String; let options: [String]; let choice: Int
@@ -642,6 +667,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var label = Label()
     var peekLabels: [Label] = []
     var threads: [String: ThreadInfo] = [:]
+    /// the last time Mimetic spoke in each chat, so a new one shows on its drop once
+    var spokeSeen: [String: String] = [:]
+    var spokePrimed = false
+    var sentLabels: [Label] = []
     var daemonUp = false
     var on = true
     var peeking = false
@@ -937,7 +966,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         guard let a = d.attachment else { return ("Matching…", "") }
         guard let t = threads[a.threadId] else { return (a.title, daemonUp ? "Not active in the last 30 days" : "The watcher is starting") }
         let todos = t.todos.isEmpty ? "" : " · \(t.done) of \(t.todos.count) to-dos done"
-        return (t.title, Tone.of(t.state).label + todos)
+        let state = t.spoke != nil && Tone.of(t.state) == .cobalt ? "Spoke up as you" : Tone.of(t.state).label
+        let sent = t.spoke.map { " · sent as you \(ago($0.at))" } ?? ""
+        return (t.title, state + todos + sent)
     }
 
     // MARK: dropping
@@ -1168,8 +1199,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             for d in drops where !d.dispenser {
                 if let a = d.attachment, !d.view.thinking { d.view.tone = Tone.of(threads[a.threadId]?.state) }
             }
+            if s != nil { showNewlySpoken() }
             if wasUp != daemonUp || s != nil { rebuildMenu() }
             writeStatus()
+        }
+    }
+
+    /// When Mimetic sends something into a chat, its drop says so for a few seconds: the chat
+    /// itself shows it only as a hook note. What it sent before this app started isn't shown.
+    func showNewlySpoken() {
+        let first = !spokePrimed
+        spokePrimed = true
+        for (id, t) in threads {
+            guard let sp = t.spoke, spokeSeen[id] != sp.at else { continue }
+            spokeSeen[id] = sp.at
+            guard !first, let d = drops.first(where: { $0.attachment?.threadId == id && $0.panel.isVisible }) else { continue }
+            let l = Label()
+            sentLabels.append(l)
+            l.show("Sent as you: \(t.title)", gist(sp.detail), beside: d.panel.frame)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak l] in
+                l?.hide()
+                self?.sentLabels.removeAll { $0 === l }
+            }
         }
     }
 
@@ -1391,7 +1442,16 @@ struct Card: View {
                     Text("DECIDED FOR YOU · TAP ANOTHER OPTION TO CHANGE IT").font(.caption2).foregroundColor(.secondary)
                     ForEach(Array(ds.prefix(3)), id: \.at) { d in decisionRow(t, d) }
                 }
-                if let draft = t.draft, t.state != "done" {
+                if let sp = t.spoke {
+                    Text("SAID AS YOU · \(ago(sp.at).uppercased())").font(.caption2).foregroundColor(.secondary)
+                    Text(sp.detail).font(.system(.callout, design: .monospaced))
+                        .fixedSize(horizontal: false, vertical: true)
+                        .padding(8)
+                        .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
+                    Text("The agent got this as Stop hook feedback, so \(t.app) shows it as a hook note starting “[Mimetic, speaking for you]”, not as your message.")
+                        .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
+                }
+                if let draft = t.draft, t.state != "done", draft != t.spoke?.detail {
                     Text(t.send == true ? "SAYS AS YOU WHEN THE AGENT STOPS" : "WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)
                     Text(draft).font(.system(.callout, design: .monospaced))
                         .fixedSize(horizontal: false, vertical: true)
