@@ -257,20 +257,22 @@ async fn codex_reads_message_items_and_legacy_rollouts() {
 fn reads_t3_titles_and_subagents() {
     let db = rusqlite::Connection::open_in_memory().unwrap();
     db.execute_batch(r#"
-        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, updated_at TEXT);
+        CREATE TABLE orchestration_v2_projection_threads(thread_id TEXT, project_id TEXT, title TEXT, archived_at TEXT, deleted_at TEXT, payload_json TEXT, updated_at TEXT, created_at TEXT);
         CREATE TABLE orchestration_v2_projection_provider_threads(provider_thread_id TEXT, thread_id TEXT, payload_json TEXT);
         CREATE TABLE projection_projects(project_id TEXT, title TEXT);
         INSERT INTO projection_projects VALUES('p1','No project');
-        INSERT INTO orchestration_v2_projection_threads VALUES('t1','p1','New Personal Project Kickoff',NULL,NULL,'{"lineage":{},"lastVisitedAt":"2026-12-04T00:03:00Z"}','2026-12-04');
-        INSERT INTO orchestration_v2_projection_threads VALUES('t2','p1','Art: glass + cloth',NULL,NULL,'{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}','2026-12-03');
-        INSERT INTO orchestration_v2_projection_threads VALUES('t3','p1','Gone',NULL,'2026-01-01',NULL,NULL);
+        INSERT INTO orchestration_v2_projection_threads VALUES('t1','p1','New Personal Project Kickoff',NULL,NULL,'{"lineage":{},"lastVisitedAt":"2026-12-04T00:03:00Z","createdBy":"user"}','2026-12-04','2026-12-03T23:00:00.000Z');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t4','p1','Launched by an agent',NULL,NULL,'{"lineage":{},"createdBy":"agent","creationSource":"mcp"}','2026-12-04','2026-12-04T01:00:00.000Z');
+        INSERT INTO orchestration_v2_projection_provider_threads VALUES('e','t4','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-4"}}');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t2','p1','Art: glass + cloth',NULL,NULL,'{"lineage":{"relationshipToParent":"subagent","parentThreadId":"t1"}}','2026-12-03','2026-12-03T23:30:00.000Z');
+        INSERT INTO orchestration_v2_projection_threads VALUES('t3','p1','Gone',NULL,'2026-01-01',NULL,NULL,NULL);
         INSERT INTO orchestration_v2_projection_provider_threads VALUES('a','t1','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-1"}}');
         INSERT INTO orchestration_v2_projection_provider_threads VALUES('b','t1','{"nativeThreadRef":{"driver":"antigravity","nativeId":"other"}}');
         INSERT INTO orchestration_v2_projection_provider_threads VALUES('c','t2','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-2"}}');
         INSERT INTO orchestration_v2_projection_provider_threads VALUES('d','t3','{"nativeThreadRef":{"driver":"claudeAgent","nativeId":"sess-3"}}');
     "#).unwrap();
     let m = mimetic::t3::read_from(&db).unwrap();
-    assert_eq!(m.len(), 2);
+    assert_eq!(m.len(), 3);
     assert_eq!(m["sess-1"].title, "New Personal Project Kickoff");
     assert!(!m["sess-1"].subagent);
     assert!(m["sess-2"].subagent);
@@ -280,6 +282,14 @@ fn reads_t3_titles_and_subagents() {
         Some("2026-12-04T00:03:00Z")
     );
     assert_eq!(m["sess-2"].last_visited.as_deref(), Some("2026-12-03"));
+    assert_eq!(
+        m["sess-1"].created.as_deref(),
+        Some("2026-12-03T23:00:00.000Z")
+    );
+    assert_eq!(m["sess-1"].created_by.as_deref(), Some("user"));
+    // a thread an agent launched through T3's tools has no lineage, but isn't yours
+    assert_eq!(m["sess-4"].created_by.as_deref(), Some("agent"));
+    assert!(!m["sess-4"].subagent);
 }
 
 #[tokio::test]
@@ -299,6 +309,8 @@ async fn t3_title_wins_and_exact_sidebar_text_matches() {
             archived: false,
             settled: false,
             last_visited: None,
+            created: None,
+            created_by: None,
         },
     );
     let st = mimetic::view::state(&e, 9999, true).unwrap();
@@ -347,6 +359,8 @@ async fn a_drop_on_t3_lists_only_t3_threads_most_recently_opened_first() {
         archived: false,
         settled: false,
         last_visited: Some(at.into()),
+        created: None,
+        created_by: None,
     };
     e.t3.insert(
         "5f1c2b7e-claude-sample".into(),
@@ -1403,6 +1417,8 @@ async fn a_t3_chat_moved_to_another_account_is_still_your_chat() {
         archived: false,
         settled: false,
         last_visited: None,
+        created: None,
+        created_by: None,
     };
     e.t3.insert("5f1c2b7e-claude-sample".into(), chat.clone());
     e.t3.insert("handoff-sample".into(), chat);

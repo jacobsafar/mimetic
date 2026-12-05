@@ -19,6 +19,10 @@ pub struct T3Thread {
     pub settled: bool,
     /// when you last opened it in T3; the one you're looking at has the newest
     pub last_visited: Option<String>,
+    /// when you started it in T3, so a thread started after you turned on auto-attach is new
+    pub created: Option<String>,
+    /// who started it, as T3 records it: "user", "agent" (launched through T3's tools) or "system"
+    pub created_by: Option<String>,
 }
 
 pub fn db_path() -> PathBuf {
@@ -38,7 +42,9 @@ SELECT json_extract(p.payload_json,'$.nativeThreadRef.nativeId') AS session_id,
        json_extract(t.payload_json,'$.lineage.relationshipToParent'),
        json_extract(t.payload_json,'$.lineage.parentThreadId'),
        pr.title,
-       COALESCE(json_extract(t.payload_json,'$.lastVisitedAt'), t.updated_at)
+       COALESCE(json_extract(t.payload_json,'$.lastVisitedAt'), t.updated_at),
+       t.created_at,
+       json_extract(t.payload_json,'$.createdBy')
 FROM orchestration_v2_projection_provider_threads p
 JOIN orchestration_v2_projection_threads t USING(thread_id)
 LEFT JOIN projection_projects pr ON pr.project_id = t.project_id
@@ -86,6 +92,8 @@ pub fn read_from(db: &Connection) -> Result<HashMap<String, T3Thread>> {
                 parent: r.get(6)?,
                 project: r.get::<_, Option<String>>(7)?.filter(|p| !p.is_empty()),
                 last_visited: r.get::<_, Option<String>>(8).ok().flatten(),
+                created: r.get::<_, Option<String>>(9).ok().flatten(),
+                created_by: r.get::<_, Option<String>>(10).ok().flatten(),
             },
         ))
     })?;

@@ -10,7 +10,8 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
 ## What we never compromise on
 
 1. **Read-only by default.** Mimetic never types into a chat and never writes another app's data.
-   T3 Code's database is opened with `mode=ro`. The one exception is opt-in, per chat: with
+   T3 Code's database is opened with `mode=ro`. The one exception is opt-in, per chat (or, with
+   "Watch new T3 threads automatically" turned on, for each T3 thread started after that): with
    "Speak for me in this chat" on, Mimetic's Stop hook returns your next message (the nudge about
    open to-dos), never right after Mimetic spoke (`stop_hook_active`). When the agent stops to ask
    you something, Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to

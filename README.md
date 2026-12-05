@@ -80,6 +80,12 @@ and Codex so it hears the moment an agent stops.
   gold and waits for you.
 - **Chats with no window.** For a chat you can't drop onto, pick it from the menu bar under
   **Watch a chat without a drop**.
+- **New T3 threads, watched for you.** With **Watch new T3 threads automatically** on (menu bar),
+  every T3 Code thread you start from then on (on Claude; Mimetic reads T3's Claude threads) is
+  watched from the menu bar with **Speak for me** on. Threads an agent starts, sub-agents (they
+  come along with their thread as always) and threads from before you turned it on aren't. Detach
+  one and it stays detached, even after T3 hands it to another account. A thread quiet for 30 days
+  leaves the list.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
   a copy. The ledger is a SQLite file at `~/Library/Application Support/mimetic/ledger.db`.
