@@ -46,11 +46,20 @@ struct ThreadInfo: Decodable {
 }
 struct Spoken: Decodable { let at: String; let detail: String }
 
-/// "just now", "5 min ago", "3 h ago", "2 d ago"
-func ago(_ iso: String) -> String {
+func parseDate(_ iso: String) -> Date? {
     let f = ISO8601DateFormatter()
     f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
-    guard let d = f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso) else { return "" }
+    return f.date(from: iso) ?? ISO8601DateFormatter().date(from: iso)
+}
+
+/// within the last two minutes
+func isRecent(_ iso: String) -> Bool {
+    parseDate(iso).map { Date().timeIntervalSince($0) < 120 } ?? false
+}
+
+/// "just now", "5 min ago", "3 h ago", "2 d ago"
+func ago(_ iso: String) -> String {
+    guard let d = parseDate(iso) else { return "" }
     let s = Int(Date().timeIntervalSince(d))
     if s < 60 { return "just now" }
     if s < 3600 { return "\(s / 60) min ago" }
@@ -670,7 +679,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     /// the last time Mimetic spoke in each chat, so a new one shows on its drop once
     var spokeSeen: [String: String] = [:]
     var spokePrimed = false
-    var sentLabels: [Label] = []
+    /// the "Sent as you" label showing beside each chat's drop, one per chat
+    var sentLabels: [String: Label] = [:]
     var daemonUp = false
     var on = true
     var peeking = false
@@ -953,6 +963,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         d.view.onHover = { [weak self, weak d] inside in
             guard let self, let d else { return }
             d.hovering = inside
+            if inside, let id = d.attachment?.threadId { self.sentLabels.removeValue(forKey: id)?.hide() }
             if inside, !d.dispenser {
                 let (t, s) = self.describe(d)
                 self.label.show(t, s, beside: d.panel.frame)
@@ -1213,13 +1224,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         for (id, t) in threads {
             guard let sp = t.spoke, spokeSeen[id] != sp.at else { continue }
             spokeSeen[id] = sp.at
-            guard !first, let d = drops.first(where: { $0.attachment?.threadId == id && $0.panel.isVisible }) else { continue }
+            // an older message's label goes, whether or not this one shows
+            sentLabels.removeValue(forKey: id)?.hide()
+            // only what was just sent: a chat back in the 30-day list brings its old message along
+            guard !first, isRecent(sp.at),
+                  let d = drops.first(where: { $0.attachment?.threadId == id && $0.panel.isVisible }), !d.hovering
+            else { continue }
             let l = Label()
-            sentLabels.append(l)
+            sentLabels[id] = l
             l.show("Sent as you: \(t.title)", gist(sp.detail), beside: d.panel.frame)
-            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self, weak l] in
-                l?.hide()
-                self?.sentLabels.removeAll { $0 === l }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 6) { [weak self] in
+                // a newer message to the same chat keeps its label up for its own 6 s
+                guard let self, self.spokeSeen[id] == sp.at else { return }
+                self.sentLabels.removeValue(forKey: id)?.hide()
             }
         }
     }
@@ -1451,7 +1468,7 @@ struct Card: View {
                     Text("The agent got this as Stop hook feedback, so \(t.app) shows it as a hook note starting “[Mimetic, speaking for you]”, not as your message.")
                         .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
-                if let draft = t.draft, t.state != "done", draft != t.spoke?.detail {
+                if let draft = t.draft, t.state != "done", !(t.spoke?.detail.hasSuffix(draft) ?? false) {
                     Text(t.send == true ? "SAYS AS YOU WHEN THE AGENT STOPS" : "WOULD SAY AS YOU").font(.caption2).foregroundColor(.secondary)
                     Text(draft).font(.system(.callout, design: .monospaced))
                         .fixedSize(horizontal: false, vertical: true)
