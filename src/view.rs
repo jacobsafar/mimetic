@@ -47,6 +47,13 @@ pub struct ThreadView {
     pub seen: Vec<Seen>,
     /// the thread that started this one, when it's a sub-agent
     pub parent: Option<String>,
+    /// when it was started in T3 Code, and by whom ("user", "agent", "system"), for auto-attaching
+    /// the threads you start after turning it on
+    pub started: Option<String>,
+    pub started_by: Option<String>,
+    /// T3 Code's own id for the chat; it outlives the session id when T3 hands the chat to
+    /// another account
+    pub t3_thread: Option<String>,
     /// sub-agents this thread started
     pub subagents: Vec<String>,
     /// you let Mimetic send its nudge into this chat
@@ -248,6 +255,9 @@ fn view(
             .collect(),
         seen,
         parent: None,
+        started: t3.and_then(|x| x.created.clone()),
+        started_by: t3.and_then(|x| x.created_by.clone()),
+        t3_thread: t3.map(|x| x.thread_id.clone()),
         subagents: vec![],
         send: false,
     }

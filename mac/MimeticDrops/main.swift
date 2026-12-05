@@ -36,6 +36,10 @@ struct ThreadInfo: Decodable {
     let subagents: [String]?
     let last_event_at: String?
     let parent: String?
+    /// when it was started in T3 Code, by whom ("user", "agent", "system"), and T3's own chat id
+    let started: String?
+    let started_by: String?
+    let t3_thread: String?
     /// you let Mimetic send its nudge into this chat
     let send: Bool?
     /// answers Mimetic gave (or would give) when the agent stopped to ask, newest first
@@ -870,6 +874,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             w.submenu = sub
             m.addItem(w)
         }
+        item("Watch new T3 threads automatically (Claude)", state: autoSince != nil) { [weak self] in self?.toggleAutoAttach() }
         item("Detach all drops") { [weak self] in self?.detachAll() }
         m.addItem(.separator())
         item("Settings…", ",", mods: [.command]) { [weak self] in self?.openSettings() }
@@ -1205,6 +1210,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let wasUp = daemonUp
             daemonUp = s != nil
             if let s { threads = s }
+            if s != nil { autoAttach() }
             if s != nil { await Daemon.setWatched(watchedIds()) }
             for d in drops where !d.view.metalReady { d.showTone(d.view.tone) }
             for d in drops where !d.dispenser {
@@ -1278,9 +1284,77 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         return ids
     }
 
+    /// Watch every new T3 Code thread you start, with "Speak for me" on: on since this time, off
+    /// when nil. Only threads you started (not an agent) after it was turned on, never a sub-agent.
+    var autoSince: String? {
+        get { UserDefaults.standard.string(forKey: "autoAttachSince") }
+        set { UserDefaults.standard.set(newValue, forKey: "autoAttachSince") }
+    }
+    /// T3 chats auto-attach already took up (by T3's own id, which survives a hand-off to another
+    /// account), so one you detach stays detached
+    var autoTaken: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "autoAttachTaken") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "autoAttachTaken") }
+    }
+    /// the sessions auto-attach pinned, so they can leave the list once they go quiet for good
+    var autoPinned: [String] {
+        get { UserDefaults.standard.stringArray(forKey: "autoAttachPinned") ?? [] }
+        set { UserDefaults.standard.set(newValue, forKey: "autoAttachPinned") }
+    }
+
+    func toggleAutoAttach() {
+        let f = ISO8601DateFormatter()
+        f.formatOptions = [.withInternetDateTime, .withFractionalSeconds]
+        autoSince = autoSince == nil ? f.string(from: Date()) : nil
+        rebuildMenu()
+        poll()
+    }
+
+    /// New T3 Code threads you start join the watched list, with speaking for you on. A chat T3
+    /// hands to another account (a new session, same T3 chat) stays watched only if it still was.
+    func autoAttach() {
+        guard let since = autoSince.flatMap(parseDate) else { return }
+        var taken = autoTaken, mine = autoPinned, p = pinned
+        // sessions auto-attach pinned that dropped out of the last 30 days leave the list
+        let gone = mine.filter { threads[$0] == nil }
+        if !gone.isEmpty {
+            p.removeAll { gone.contains($0) }
+            mine.removeAll { gone.contains($0) }
+        }
+        for t in threads.values where t.app == "T3 Code" && t.parent == nil && t.started_by == "user" {
+            guard let chat = t.t3_thread, !p.contains(t.id) else { continue }
+            // a brand-new chat speaks for you; a hand-off keeps what the watched session had
+            var speak = true
+            if taken.contains(chat) {
+                // a hand-off of a chat that's still watched: the new session is watched too
+                let prev = threads.values.first { $0.t3_thread == chat && $0.id != t.id && p.contains($0.id) }
+                guard let prev, !mine.contains(t.id) else { continue }
+                speak = prev.send ?? false
+            } else {
+                guard t.started.flatMap(parseDate).map({ $0 > since }) ?? false else { continue }
+                taken.append(chat)
+            }
+            p.append(t.id)
+            mine.append(t.id)
+            if speak { Task { await Daemon.setSend(t.id, true) } }
+        }
+        if taken != autoTaken { autoTaken = Array(taken.suffix(1000)) }
+        autoPinned = mine
+        if p != pinned {
+            pinned = p
+            save()
+        }
+    }
+
     func togglePinned(_ id: String) {
         var p = pinned
-        if let i = p.firstIndex(of: id) { p.remove(at: i) } else { p.append(id) }
+        if let i = p.firstIndex(of: id) {
+            p.remove(at: i)
+            // unwatched means nothing is said for you there, now or when you watch it again
+            Task { await Daemon.setSend(id, false) }
+        } else {
+            p.append(id)
+        }
         pinned = p
         save()
         rebuildMenu()
