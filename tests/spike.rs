@@ -51,11 +51,19 @@ async fn claude_thread_gets_todos_proof_and_a_nudge() {
         "{:?}",
         nudge.remaining
     );
+    // every open to-do is named, none left to "and 2 more"
+    for r in &nudge.remaining {
+        let first = r.chars().next().unwrap().to_lowercase().to_string();
+        let rest: String = r.chars().skip(1).collect();
+        assert!(
+            nudge.draft.contains(&format!("- {first}{rest}")),
+            "{r}: {}",
+            nudge.draft
+        );
+    }
     assert!(
-        nudge
-            .draft
-            .contains("more from my messages\nif not, can you finish them?"),
-        "names at most three: {}",
+        !nudge.draft.contains("more from my messages"),
+        "{}",
         nudge.draft
     );
     // a question, not a verdict: Mimetic may have missed the proof
@@ -867,7 +875,7 @@ fn each_item_in_the_draft_carries_what_you_said_around_it() {
     assert_eq!(todos[1].context.as_deref(), Some("Draw these: - Iron Hook"));
     let d = mimetic::engine::draft_for(&todos);
     assert!(d.starts_with("did these get done?\n"), "{d}");
-    assert!(d.contains("(I said: \"add the welcome line"), "{d}");
+    assert!(d.contains("\n  I said: \"add the welcome line"), "{d}");
     assert!(d.ends_with("if not, can you finish them?"), "{d}");
 }
 
@@ -978,7 +986,7 @@ async fn a_todo_that_leans_on_what_came_before_is_said_plainly() {
     );
     let draft = mimetic::engine::draft_for(std::slice::from_ref(&t));
     assert!(
-        draft.contains("keep the save toast open until the user closes it (I said:"),
+        draft.contains("keep the save toast open until the user closes it\nI said:"),
         "{draft}"
     );
     // asked once: the message isn't sent again for a to-do already said plainly
@@ -1553,4 +1561,226 @@ async fn want_me_to_carry_on_with_nothing_of_yours_open_waits_for_you() {
     assert!(n.is_none(), "nothing is said for you");
     let s = mimetic::view::state(&e, 9999, false).unwrap();
     assert_eq!(s.threads[0].state, "needs_you");
+}
+
+#[test]
+fn a_nudge_says_each_ask_in_full_and_what_mimetic_saw_of_it() {
+    use mimetic::ledger::Evidence;
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let e = engine();
+    let long = format!(
+        "make the settings screen scroll smoothly {}and keep the header pinned at the very end",
+        "while the list of accounts loads in the background ".repeat(5)
+    );
+    assert!(long.chars().count() > 240);
+    let p = e
+        .ledger
+        .add_prompt(
+            "t",
+            &format!("thanks.\n{long}\nadd a dark mode toggle"),
+            &at,
+        )
+        .unwrap();
+    let scroll = e
+        .ledger
+        .add_todo("t", p, "make the settings screen scroll smoothly")
+        .unwrap();
+    let dark = e.ledger.add_todo("t", p, "add a dark mode toggle").unwrap();
+    // the judge's reason, and the agent's own word with no proof behind it
+    e.ledger
+        .mark(
+            scroll,
+            "claimed",
+            Some(Evidence {
+                note: "claimed: claude: fix written, nobody scrolled it on a device yet (L9: The fix is in.)".into(),
+                at: at.clone(),
+            }),
+        )
+        .unwrap();
+    e.ledger
+        .mark(
+            dark,
+            "claimed",
+            Some(Evidence {
+                note: "claimed: Dark mode is done.".into(),
+                at: at.clone(),
+            }),
+        )
+        .unwrap();
+    let d = mimetic::engine::draft_for(&e.ledger.todos("t").unwrap());
+    // what you said, whole: not cut at 240 characters
+    assert!(d.contains(&format!("I said: \"{long}\"")), "{d}");
+    assert!(
+        d.contains("what I see: fix written, nobody scrolled it on a device yet\n"),
+        "{d}"
+    );
+    assert!(
+        d.contains(
+            "what I see: you said it's done (\"Dark mode is done.\"), but I don't see proof yet"
+        ),
+        "{d}"
+    );
+}
+
+#[test]
+fn what_mimetic_sees_is_read_right_and_rewording_it_is_not_a_new_nudge() {
+    use mimetic::ledger::Evidence;
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt(
+            "t",
+            "add a dark mode toggle\nfix the scrolling on the feed\nrename the export button",
+            &at,
+        )
+        .unwrap();
+    let claim = |e: &Engine, id: i64, note: &str| {
+        e.ledger
+            .mark(
+                id,
+                "claimed",
+                Some(Evidence {
+                    note: note.into(),
+                    at: at.clone(),
+                }),
+            )
+            .unwrap()
+    };
+    let dark = e.ledger.add_todo("t", p, "add a dark mode toggle").unwrap();
+    let scroll = e
+        .ledger
+        .add_todo("t", p, "fix the scrolling on the feed")
+        .unwrap();
+    let rename = e
+        .ledger
+        .add_todo("t", p, "rename the export button")
+        .unwrap();
+    // the agent's words, even shaped like a judge's note, stay its claim
+    claim(
+        &e,
+        dark,
+        "claimed: Done: added the toggle (Linux build untested)",
+    );
+    // the judge's cited line has parentheses of its own
+    claim(
+        &e,
+        scroll,
+        "claimed: claude: said done, nothing ran (L12: Fixed scrolling (Linux too))",
+    );
+    claim(
+        &e,
+        rename,
+        "claimed: codex: renamed in one place only (L4: Renamed it.)",
+    );
+    let d = mimetic::engine::draft_for(&e.ledger.todos("t").unwrap());
+    assert!(
+        d.contains("what I see: you said it's done (\"Done: added the toggle (Linux build untested)\"), but I don't see proof yet"),
+        "{d}"
+    );
+    assert!(d.contains("what I see: said done, nothing ran\n"), "{d}");
+    assert!(d.contains("what I see: renamed in one place only\n"), "{d}");
+
+    // said once; the judge saying the same thing in other words doesn't say it again
+    assert!(e.on_stop("t").unwrap().is_some());
+    claim(
+        &e,
+        scroll,
+        "claimed: claude: claimed done, no test run yet (L13: Scrolling is fixed.)",
+    );
+    assert!(e.on_stop("t").unwrap().is_none());
+}
+
+#[test]
+fn a_shared_lead_in_is_quoted_once_and_a_long_nudge_stays_readable() {
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let e = engine();
+    let lead = format!(
+        "for the launch {}",
+        "with everything we discussed today ".repeat(20)
+    );
+    let bullets: Vec<String> = (0..30)
+        .map(|i| format!("- ship piece number {i} of the launch"))
+        .collect();
+    let p = e
+        .ledger
+        .add_prompt("t", &format!("{lead}\n{}", bullets.join("\n")), &at)
+        .unwrap();
+    for i in 0..30 {
+        e.ledger
+            .add_todo("t", p, &format!("ship piece number {i} of the launch"))
+            .unwrap();
+    }
+    let d = mimetic::engine::draft_for(&e.ledger.todos("t").unwrap());
+    // every ask is still named
+    for i in 0..30 {
+        assert!(
+            d.contains(&format!("ship piece number {i} of the launch")),
+            "{i}"
+        );
+    }
+    assert!(d.len() < 12_000, "{} bytes", d.len());
+}
+
+#[test]
+fn near_the_size_limit_a_longer_judge_reason_still_isnt_a_new_nudge() {
+    use mimetic::ledger::Evidence;
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let words = [
+        "alpha", "bravo", "charlie", "delta", "echo", "foxtrot", "golf", "hotel", "india",
+        "juliet", "kilo", "lima",
+    ];
+    let lines: Vec<String> = words
+        .iter()
+        .map(|w| {
+            format!(
+                "{w} screen polish {}",
+                "with the spacing we talked about ".repeat(20)
+            )
+        })
+        .collect();
+    let p = e.ledger.add_prompt("t", &lines.join("\n"), &at).unwrap();
+    let ids: Vec<i64> = words
+        .iter()
+        .map(|w| {
+            e.ledger
+                .add_todo("t", p, &format!("{w} screen polish"))
+                .unwrap()
+        })
+        .collect();
+    let claim = |e: &Engine, why: &str| {
+        e.ledger
+            .mark(
+                ids[0],
+                "claimed",
+                Some(Evidence {
+                    note: format!("claimed: claude: {why} (L1: done)"),
+                    at: at.clone(),
+                }),
+            )
+            .unwrap()
+    };
+    claim(&e, "short");
+    assert!(e.on_stop("t").unwrap().is_some());
+    claim(
+        &e,
+        &"a much longer reason the judge gave this time ".repeat(10),
+    );
+    assert!(
+        e.on_stop("t").unwrap().is_none(),
+        "the same asks went out again"
+    );
 }

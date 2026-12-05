@@ -217,10 +217,15 @@ fn view(
         decisions: Vec::new(),
         events: counts.get(&t.id).copied().unwrap_or(0),
         // once the agent is answered for you, the to-do nudge waits for its next stop
+        // not when it's what was just said as you, give or take what Mimetic sees now
         draft: if open.is_empty() || t.state == "decided" {
             None
         } else {
-            Some(draft_for(&open))
+            Some(draft_for(&open)).filter(|d| {
+                !spoke.as_ref().is_some_and(|s| {
+                    crate::engine::asks_in(&s.detail).ends_with(&crate::engine::asks_in(d))
+                })
+            })
         },
         spoke,
         verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
