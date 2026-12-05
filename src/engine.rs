@@ -1103,6 +1103,9 @@ impl Engine {
             let watched = self.ledger.watched()?.contains(&sid);
             // sent only into a chat with a drop on it and sending switched on
             let sending = watched && !again && self.ledger.sending()?.contains(&sid);
+            // a question the agent stopped on: Mimetic doesn't answer it. Only "want me to carry
+            // on?" with your to-dos still open gets the nudge, which is your own asks, not an answer
+            let mut asked = None;
             if watched && !again {
                 let reply = payload
                     .get("last_assistant_message")
@@ -1112,28 +1115,30 @@ impl Engine {
                 if let Some(reply) = reply
                     && let Some(q) = crate::decide::question_in(&reply)
                 {
-                    return self.decide_for_you(&sid, q, &reply, sending).await;
+                    let open = self
+                        .ledger
+                        .todos(&sid)?
+                        .iter()
+                        .any(|t| t.status != "done" && t.status != "dropped");
+                    // with sending off nothing goes, so the drop says the agent is waiting on you
+                    if !(sending && open && carry_on(&q)) {
+                        return self.wait_for_you(&sid, &q);
+                    }
+                    asked = Some(q);
                 }
             }
-            let changes = if sending {
-                self.changes_to_send(&sid)?
-            } else {
-                String::new()
-            };
             let mut n = match self.on_stop(&sid)? {
                 Some(n) => n,
-                // nothing new to nudge about, but you changed an answer: that still goes
-                None if !changes.is_empty() => Nudge {
-                    thread: sid.clone(),
-                    remaining: vec![],
-                    draft: String::new(),
-                    send: false,
-                },
-                None => return Ok(None),
+                // the nudge was already said: the question is yours
+                None => {
+                    return match asked {
+                        Some(q) => self.wait_for_you(&sid, &q),
+                        None => Ok(None),
+                    };
+                }
             };
             n.send = sending;
             if n.send {
-                n.draft = join(&changes, &n.draft);
                 self.ledger.verdict(&sid, "nudged", &n.draft)?;
             }
             return Ok(Some(n));
@@ -1141,81 +1146,12 @@ impl Engine {
         Ok(None)
     }
 
-    /// The agent stopped to ask you something. Answer the way you most likely would, from what
-    /// you asked for, unless the step can't be undone: that one waits for you (the drop goes gold).
-    async fn decide_for_you(
-        &mut self,
-        sid: &str,
-        q: crate::decide::Question,
-        reply: &str,
-        sending: bool,
-    ) -> Result<Option<Nudge>> {
-        use crate::decide::{Decision, cannot_undo, reply_for, settle};
-        let asked: Vec<String> = {
-            let p = self.ledger.prompts(sid)?;
-            p[p.len().saturating_sub(6)..].to_vec()
-        };
-        let jev = if cannot_undo(&q.text) {
-            None
-        } else {
-            self.judge.pick(&q, reply, &asked).await
-        };
-        let settled = settle(&q, jev)
-            .filter(|(i, _, _)| !cannot_undo(&q.text) && !cannot_undo(&q.options[*i]));
-        let Some((choice, confidence, flagged)) = settled else {
-            self.ledger.set_state(sid, "needs_you")?;
-            self.ledger.verdict(sid, "needs_you", &q.text)?;
-            return Ok(None);
-        };
-        let d = Decision {
-            question: q.text.clone(),
-            options: q.options.clone(),
-            choice,
-            confidence,
-            flagged,
-            sent: sending,
-            at: String::new(),
-            changed: false,
-        };
-        self.ledger.set_state(sid, "decided")?;
-        self.ledger
-            .verdict(sid, "decided", &serde_json::to_string(&d)?)?;
-        let changes = if sending {
-            self.changes_to_send(sid)?
-        } else {
-            String::new()
-        };
-        let draft = join(&changes, &reply_for(&q, choice));
-        if sending {
-            self.ledger.verdict(sid, "nudged", &draft)?;
-        }
-        Ok(Some(Nudge {
-            thread: sid.to_string(),
-            remaining: vec![],
-            draft,
-            send: sending,
-        }))
-    }
-
-    /// Answers you changed since Mimetic last spoke, said as you. Marks them sent.
-    fn changes_to_send(&mut self, sid: &str) -> Result<String> {
-        let vs = self.ledger.verdicts(sid)?;
-        let from = vs
-            .iter()
-            .rposition(|v| v.kind == "change_sent")
-            .map(|i| i + 1)
-            .unwrap_or(0);
-        let lines: Vec<String> = vs[from..]
-            .iter()
-            .filter(|v| v.kind == "change")
-            .map(|v| v.detail.clone())
-            .collect();
-        if lines.is_empty() {
-            return Ok(String::new());
-        }
-        let text = lines.join("\n");
-        self.ledger.verdict(sid, "change_sent", &text)?;
-        Ok(text)
+    /// The agent stopped to ask you something. Mimetic doesn't answer for you: the question
+    /// waits for you (the drop goes gold) and nothing is sent.
+    fn wait_for_you(&mut self, sid: &str, q: &crate::decide::Question) -> Result<Option<Nudge>> {
+        self.ledger.set_state(sid, "needs_you")?;
+        self.ledger.verdict(sid, "needs_you", &q.text)?;
+        Ok(None)
     }
 
     /// You changed an answer Mimetic gave for you (the one decided at `at`). It goes to the agent,
@@ -1270,12 +1206,26 @@ fn last_reply(harness: Harness, path: &str) -> Option<String> {
         })
 }
 
-fn join(a: &str, b: &str) -> String {
-    match (a.is_empty(), b.is_empty()) {
-        (true, _) => b.to_string(),
-        (_, true) => a.to_string(),
-        _ => format!("{a}\n\n{b}"),
-    }
+/// A yes/no question about carrying on with what's already asked ("Want me to continue with the
+/// rest?"), as opposed to a choice, new scope ("Should I also add a test?"), or a step only you
+/// should say yes to.
+fn carry_on(q: &crate::decide::Question) -> bool {
+    const ON: &[&str] = &[
+        "continue",
+        "carry on",
+        "keep going",
+        "proceed",
+        "go on",
+        "the rest",
+        "remaining",
+        "finish",
+    ];
+    let t = q.text.to_lowercase();
+    q.options.len() == 2
+        && q.options[0].starts_with("Yes")
+        && q.options[1].starts_with("No,")
+        && ON.iter().any(|w| t.contains(w))
+        && !crate::decide::cannot_undo(&q.text)
 }
 
 /// What Mimetic would say as you about the open to-dos. Names at most three, so it reads like a

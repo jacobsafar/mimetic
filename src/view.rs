@@ -136,7 +136,7 @@ fn view(
         (
             "needs_you",
             format!(
-                "The agent is asking about a step that can't be undone, so it's yours: {}",
+                "The agent stopped to ask you something; Mimetic leaves questions to you: {}",
                 t.verdicts
                     .iter()
                     .rev()
@@ -212,23 +212,9 @@ fn view(
         Some(_) => "you".to_string(),
         None => t.origin.clone(),
     };
-    // only the answer to the question the agent is stopped on now: once you write again, or the
-    // agent stops for anything else, it's history
-    let decisions = t
-        .verdicts
-        .iter()
-        .rev()
-        .take_while(|_| t.state == "decided")
-        .filter(|v| v.kind == "decided")
-        .filter_map(|v| {
-            let mut d: crate::decide::Decision = serde_json::from_str(&v.detail).ok()?;
-            d.at = v.at.clone();
-            Some(d)
-        })
-        .take(1)
-        .collect();
     ThreadView {
-        decisions,
+        // answering for you is off, so an answer from before isn't shown to be changed and resent
+        decisions: Vec::new(),
         events: counts.get(&t.id).copied().unwrap_or(0),
         // once the agent is answered for you, the to-do nudge waits for its next stop
         draft: if open.is_empty() || t.state == "decided" {

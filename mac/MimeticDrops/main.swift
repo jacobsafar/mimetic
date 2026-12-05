@@ -1166,7 +1166,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             i.representedObject = act
             i.state = on ? .on : .off
             if act === send {
-                i.toolTip = "When the agent stops with to-dos still open, or stops to ask you something, Mimetic answers as you (Claude Code and Codex, through their Stop hook). Steps that can't be undone are left to you. Off until you turn it on."
+                i.toolTip = "When the agent stops with to-dos still open, Mimetic sends the nudge as you (Claude Code and Codex, through their Stop hook). Questions the agent asks wait for you. Off until you turn it on."
             }
             m.addItem(i)
         }
@@ -1583,7 +1583,7 @@ struct SettingsView: View {
                     .font(.callout).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
             }
             Section(header: Text("Connect your coding apps")) {
-                Text("Signing in lets Mimetic's judge use an account. The hook is separate: it lets Mimetic hear when an agent stops, so it can nudge or answer for you. This adds it to every account below. Your other hooks are kept and a backup is saved next to each file.")
+                Text("Signing in lets Mimetic's judge use an account. The hook is separate: it lets Mimetic hear when an agent stops, so it can nudge for you. This adds it to every account below. Your other hooks are kept and a backup is saved next to each file.")
                     .font(.caption).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 HStack {
                     Button("Connect Claude Code and Codex") {
