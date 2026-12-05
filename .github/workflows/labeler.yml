@@ -13,4 +13,4 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       # labels from changed paths only; no code from the PR is checked out or run
-      - uses: actions/labeler@v5
+      - uses: actions/labeler@v7
