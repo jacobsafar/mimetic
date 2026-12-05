@@ -265,12 +265,17 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 5 {
+        if v >= 6 {
             return Ok((0, 0));
         }
+        if v == 5 {
+            let d = self.drop_not_yours()?;
+            self.db.execute_batch("PRAGMA user_version=6")?;
+            return Ok((d, 0));
+        }
         if v == 4 {
-            let d = self.drop_rules(reextract)?;
-            self.db.execute_batch("PRAGMA user_version=5")?;
+            let d = self.drop_rules(reextract)? + self.drop_not_yours()?;
+            self.db.execute_batch("PRAGMA user_version=6")?;
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -343,12 +348,61 @@ impl Ledger {
         }
         tx.commit()?;
         dropped += self.drop_rules(reextract)?;
-        self.db.execute_batch("PRAGMA user_version=5")?;
+        dropped += self.drop_not_yours()?;
+        self.db.execute_batch("PRAGMA user_version=6")?;
         Ok((dropped, reopened))
     }
 
     /// Version 5: working rules in an agent's brief ("use your own build folder") are not to-dos.
     /// What you set by hand stays.
+    /// Messages read as yours before Mimetic knew them for a harness's own notes (a PR update
+    /// from T3 Code, a skill's instructions, a scheduled task) are forgotten, with the to-dos taken
+    /// from them, unless you marked one yourself. Another agent's words are left as they were:
+    /// a sub-agent's brief is where its to-dos come from.
+    fn drop_not_yours(&self) -> Result<usize> {
+        let prompts: Vec<(i64, String)> = {
+            let mut st = self.db.prepare_cached("SELECT id, text FROM prompts")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut n = 0;
+        let tx = self.db.unchecked_transaction()?;
+        for (pid, text) in prompts {
+            // a whole skill message saved before only its arguments were: its to-dos may be the
+            // skill's instructions, not yours
+            let skill = text
+                .trim_start()
+                .starts_with("Base directory for this skill:");
+            if !skill && crate::transcript::user_kind(&text).is_some() {
+                continue;
+            }
+            let todos: Vec<(i64, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, evidence FROM todos WHERE prompt_id=?1")?;
+                st.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            let mut kept = false;
+            for (id, ev) in todos {
+                let by_you = serde_json::from_str::<Vec<Evidence>>(&ev)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| e.note.starts_with(YOU));
+                if by_you {
+                    kept = true;
+                } else {
+                    n += tx.execute("DELETE FROM todos WHERE id=?1", [id])?;
+                }
+            }
+            // a to-do you marked keeps the message it came from, for its context
+            if !kept {
+                tx.execute("DELETE FROM prompts WHERE id=?1", [pid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
+    }
+
     fn drop_rules(&self, reextract: bool) -> Result<usize> {
         if !reextract {
             return Ok(0);
