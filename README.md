@@ -13,9 +13,9 @@ PR, merge or deploy you didn't ask for.
 
 It is **read-only** unless you say otherwise: it never types into a chat. The one thing you can turn
 on, chat by chat, is letting it speak for you (right-click the drop > **Speak for me in this chat**).
-Then, when the agent stops, Mimetic's Stop hook hands Claude Code or Codex your next message: the
-nudge when to-dos are still open, or your answer when the agent stopped to ask you something. Never
-twice in a row, and never for a step that can't be undone.
+Then, when the agent stops with to-dos still open, Mimetic's Stop hook hands Claude Code or Codex
+your next message: the nudge. Never twice in a row. When the agent stops to ask you something,
+Mimetic doesn't answer for you; only "want me to carry on?" with your to-dos open gets the nudge.
 
 > Mimetic is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or
 > T3 Tools. "Claude Code", "Codex" and "T3 Code" are named only to say which apps it reads.
@@ -75,12 +75,9 @@ and Codex so it hears the moment an agent stops.
   whether it's proof or the answer you asked for. It reads each attached chat once from the start,
   many events at once, and keeps up as new lines arrive. Only attached chats are sent to TypeSafe;
   everything else stays on the Mac. Claude still writes the plain versions and the nudges.
-- **Decided for you.** When the agent stops on a question ("Which would you like?", "Should I also
-  add a test?"), Mimetic finds the options and Jev picks the one you'd most likely choose from what
-  you asked for. When Jev isn't sure, it takes the agent's own pick (or the easiest to undo) and
-  flags it. Each answer shows on the drop under "Decided for you"; tap another option and the change
-  goes to the agent, as you, the next time it stops. A step that can't be undone (deploy, merge,
-  delete, publish, send) is never decided for you: the drop turns gold and waits.
+- **Questions are yours.** When the agent stops on a question ("Which would you like?", "Should I
+  also add a test?"), Mimetic doesn't answer for you, even with speaking for you on: the drop turns
+  gold and waits for you.
 - **Chats with no window.** For a chat you can't drop onto, pick it from the menu bar under
   **Watch a chat without a drop**.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short

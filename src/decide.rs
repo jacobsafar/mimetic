@@ -1,7 +1,6 @@
-//! When an agent stops to ask you something, Mimetic can answer for you: it finds the question
-//! and its options in the agent's last message, Jev picks what you'd most likely say from what you
-//! asked for, and the choice goes to the agent as your reply (only in chats where you turned
-//! sending on). A step that can't be undone is never decided for you: the drop turns gold.
+//! When an agent stops to ask you something, Mimetic finds the question in its last message so
+//! the drop can turn gold and wait for you. Answering for you is off for now (the engine never
+//! sends one); the option picking and replies here are kept for when it comes back.
 
 use serde::{Deserialize, Serialize};
 

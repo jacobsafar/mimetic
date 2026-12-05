@@ -1246,48 +1246,25 @@ fn stop_in(path: &str) -> serde_json::Value {
 }
 
 #[tokio::test]
-async fn when_the_agent_stops_to_ask_mimetic_answers_for_you() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = asking_chat(
-        dir.path(),
+async fn when_the_agent_stops_to_ask_the_question_waits_for_you() {
+    // even an easy choice the agent recommends one side of: Mimetic doesn't answer for you
+    for reply in [
         "Two ways to cache the menu:\n\n1. Keep it in memory\n2. Put it in SQLite so it survives restarts\n\nWhich would you like? I'd go with 2.",
-    );
-    let mut e = engine();
-    e.ledger.set_watched(&["ask".to_string()]).unwrap();
-    e.ledger.set_sending("ask", true).unwrap();
-    let n = e
-        .on_hook(Harness::Claude, &stop_in(&path))
-        .await
-        .unwrap()
-        .unwrap();
-    // no Jev here: the agent's own pick, flagged
-    assert!(n.send);
-    assert_eq!(
-        n.draft,
-        "Go with option 2: Put it in SQLite so it survives restarts"
-    );
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    let d = &s.threads[0].decisions[0];
-    assert_eq!(d.choice, 1);
-    assert!(d.flagged && d.sent);
-
-    // you change it: it goes to the agent, as you, the next time it stops
-    let line = e.change_decision("ask", &d.at, 0).unwrap();
-    assert!(line.contains("Keep it in memory"), "{line}");
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    let d = &s.threads[0].decisions[0];
-    assert!(d.choice == 0 && d.changed, "{d:?}");
-    let path = asking_chat(dir.path(), "Done: the menu is cached in SQLite.");
-    let n = e
-        .on_hook(Harness::Claude, &stop_in(&path))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(n.send);
-    assert!(n.draft.starts_with("Change of plan"), "{}", n.draft);
-    // once
-    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
-    assert!(n.is_none_or(|n| !n.draft.contains("Change of plan")));
+        "Two ways to cache the menu:\n\n- Keep it in memory\n- Put it in SQLite\n\nWhich one should I use?",
+        // new scope, with your asks still open: still yours
+        "The toast stays open now.\n\nShould I also add a test for it?",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = asking_chat(dir.path(), reply);
+        let mut e = engine();
+        e.ledger.set_watched(&["ask".to_string()]).unwrap();
+        e.ledger.set_sending("ask", true).unwrap();
+        let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+        assert!(n.is_none(), "nothing is said for you");
+        let s = mimetic::view::state(&e, 9999, false).unwrap();
+        assert_eq!(s.threads[0].state, "needs_you");
+        assert!(s.threads[0].decisions.is_empty());
+    }
 }
 
 #[tokio::test]
@@ -1305,51 +1282,6 @@ async fn a_step_that_cant_be_undone_waits_for_you() {
     let s = mimetic::view::state(&e, 9999, false).unwrap();
     assert_eq!(s.threads[0].state, "needs_you");
     assert!(s.threads[0].why.contains("deploy it to production"));
-}
-
-#[tokio::test]
-async fn with_sending_off_the_answer_is_only_shown() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = asking_chat(
-        dir.path(),
-        "The toast stays open now.\n\nShould I also add a test for it?",
-    );
-    let mut e = engine();
-    e.ledger.set_watched(&["ask".to_string()]).unwrap();
-    let n = e
-        .on_hook(Harness::Claude, &stop_in(&path))
-        .await
-        .unwrap()
-        .unwrap();
-    assert!(!n.send && n.hook_reply().is_none());
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    assert!(!s.threads[0].decisions[0].sent);
-}
-
-#[tokio::test]
-async fn jev_picks_what_you_would_say_over_the_agents_own_pick() {
-    let (url, _) = fake_jev().await;
-    let dir = tempfile::tempdir().unwrap();
-    let path = asking_chat(
-        dir.path(),
-        "Two ways to cache the menu:\n\n1. Keep it in memory\n2. Put it in SQLite\n\nWhich would you like? I'd go with 2.",
-    );
-    let mut e = Engine::new(
-        Ledger::memory().unwrap(),
-        Extractor::Heuristic,
-        Judge::jev("test-key", &url),
-    );
-    e.ledger.set_watched(&["ask".to_string()]).unwrap();
-    e.ledger.set_sending("ask", true).unwrap();
-    let n = e
-        .on_hook(Harness::Claude, &stop_in(&path))
-        .await
-        .unwrap()
-        .unwrap();
-    assert_eq!(n.draft, "Go with option 1: Keep it in memory");
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    let d = &s.threads[0].decisions[0];
-    assert!(!d.flagged && (d.confidence - 0.8).abs() < 1e-9);
 }
 
 #[test]
@@ -1508,27 +1440,6 @@ async fn a_new_message_after_done_reopens_the_chat_until_the_next_stop() {
 }
 
 #[tokio::test]
-async fn an_answer_given_for_you_is_shown_only_until_the_chat_moves_on() {
-    let dir = tempfile::tempdir().unwrap();
-    let path = asking_chat(
-        dir.path(),
-        "The toast stays open now.\n\nShould I also add a test for it?",
-    );
-    let mut e = engine();
-    e.ledger.set_watched(&["ask".to_string()]).unwrap();
-    e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    assert_eq!(s.threads[0].decisions.len(), 1);
-    // you write again: the question is behind you
-    let more = serde_json::json!({"type":"user","sessionId":"ask","timestamp":"2026-12-02T10:10:00Z","message":{"role":"user","content":"Also make the menu load in under a second"}});
-    let text = std::fs::read_to_string(&path).unwrap();
-    std::fs::write(&path, format!("{text}{more}\n")).unwrap();
-    e.ingest_file(Harness::Claude, &path).await.unwrap();
-    let s = mimetic::view::state(&e, 9999, false).unwrap();
-    assert!(s.threads[0].decisions.is_empty());
-}
-
-#[tokio::test]
 async fn mimetics_own_nudge_coming_back_is_not_your_words() {
     let mut e = engine();
     let dir = tempfile::tempdir().unwrap();
@@ -1582,4 +1493,64 @@ async fn mimetics_own_nudge_with_its_mark_is_not_your_words() {
             .all(|p| !p.contains(mimetic::engine::SENT_MARK)),
         "Mimetic's own message was read as yours"
     );
+}
+
+#[tokio::test]
+async fn want_me_to_carry_on_with_your_asks_open_gets_the_nudge_not_a_yes() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "I set up the cache module.\n\nWant me to continue with the rest?",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n.send);
+    assert!(n.draft.starts_with("did this get done?"), "{}", n.draft);
+    assert!(!n.draft.contains("Yes"), "{}", n.draft);
+    // said once: at the next such stop the question is yours
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none());
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert_eq!(s.threads[0].state, "needs_you");
+}
+
+#[tokio::test]
+async fn want_me_to_carry_on_with_sending_off_turns_the_drop_gold() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "I set up the cache module.\n\nWant me to continue with the rest?",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none());
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert_eq!(s.threads[0].state, "needs_you");
+}
+
+#[tokio::test]
+async fn want_me_to_carry_on_with_nothing_of_yours_open_waits_for_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "I set up the cache module.\n\nWant me to continue with the rest?",
+    );
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    for t in e.ledger.todos("ask").unwrap() {
+        e.ledger.mark(t.id, "done", None).unwrap();
+    }
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none(), "nothing is said for you");
+    let s = mimetic::view::state(&e, 9999, false).unwrap();
+    assert_eq!(s.threads[0].state, "needs_you");
 }
