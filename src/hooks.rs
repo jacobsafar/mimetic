@@ -116,6 +116,13 @@ fn read_json(p: &Path) -> Result<Value> {
     serde_json::from_str(&s).with_context(|| format!("{} is not valid JSON", p.display()))
 }
 
+/// A hook that runs some copy of mimetic, not another tool whose command looks alike.
+fn is_mimetic(command: &str) -> bool {
+    command
+        .split_once(" hook --harness ")
+        .is_some_and(|(exe, _)| exe.trim_matches(['"', '\'']).ends_with("mimetic"))
+}
+
 /// Adds our command under each event, once. Leaves every other hook untouched.
 pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
     let mut cfg = if cfg.is_object() {
@@ -150,10 +157,12 @@ pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
                 let ours = h
                     .get("command")
                     .and_then(Value::as_str)
-                    .is_some_and(|c| c.contains(" hook --harness "));
+                    .is_some_and(is_mimetic);
                 if ours {
                     present = true;
-                    // an older install's timeout is brought up to date
+                    // an older install's command and timeout are brought up to date: a hook
+                    // left pointing at another copy of mimetic (an old build) runs old code
+                    h["command"] = json!(command);
                     h["timeout"] = json!(timeout_for(ev));
                 }
             }
@@ -216,6 +225,26 @@ mod tests {
             after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
             HOOK_TIMEOUT
         );
+    }
+
+    #[test]
+    fn a_hook_pointing_at_another_copy_of_mimetic_is_moved_to_this_one() {
+        let old = "/Users/you/src/mimetic/target/release/mimetic hook --harness claude";
+        let new = "/Applications/Mimetic.app/Contents/MacOS/mimetic hook --harness claude";
+        let before = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": old, "timeout": 90}]}]}});
+        let after = merge(&before, new, &["Stop"]);
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], new);
+    }
+
+    #[test]
+    fn another_tools_look_alike_hook_is_left_alone() {
+        let other = "/usr/local/bin/othertool hook --harness claude";
+        let before =
+            json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": other}]}]}});
+        let after = merge(&before, "/bin/mimetic hook --harness claude", &["Stop"]);
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], other);
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 2);
     }
 
     #[test]
