@@ -67,6 +67,15 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("Stop hook feedback:")
         || t.starts_with("Stop hook blocking error")
         || t.starts_with(crate::engine::SENT_MARK)
+        // T3 Code's own notes: a PR it watches for you changed, or a chat moved to another account
+        || (t.starts_with("Update on pull request #") && t.contains("which T3 Code is watching"))
+        || (t.starts_with("Pull request #") && t.contains("T3 Code stopped watching"))
+        || t.starts_with("Continue where you left off. The other Claude account")
+        // a scheduled task, CI watchers and artifact notes (a skill's instructions are handled in
+        // user_kind: only what you typed after the command is yours)
+        || t.starts_with("<scheduled-task")
+        || t.starts_with("<ci-monitor-event")
+        || t.starts_with("<artifact-content-authored-by-others")
 }
 
 /// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs
@@ -84,13 +93,26 @@ pub fn is_relayed(text: &str) -> bool {
         // a coordinator session handing work to a thread session
         || t.starts_with("The note below was written by the coordinator")
         || t.starts_with("<coordinator-relay")
+        || t.starts_with("<relay from=")
+        // another session, or a task T3 Code delegated, speaking in the user's seat
+        || t.starts_with("Another Claude session sent a message")
+        || t.starts_with("<cross-session-message")
+        || t.starts_with("<agent-message")
+        || t.starts_with("Delegated task node:")
 }
 
 /// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.
 pub fn user_kind(text: &str) -> Option<crate::model::EventKind> {
     use crate::model::EventKind;
     let cleaned = strip_blocks(text);
-    let text = cleaned.trim();
+    let mut text = cleaned.trim();
+    // a skill's instructions: only the arguments you typed after the slash command are yours
+    if text.starts_with("Base directory for this skill:") {
+        text = text
+            .rsplit_once("\nARGUMENTS:")
+            .map(|(_, a)| a.trim())
+            .unwrap_or("");
+    }
     if is_injected(text) {
         None
     } else if is_relayed(text) {
@@ -123,6 +145,16 @@ pub fn strip_blocks(text: &str) -> String {
                     out.truncate(i);
                     break;
                 }
+            }
+        }
+    }
+    // "[Image: original 1320x2868, ...]" and "[Image #1]": a pasted image, not words; what you
+    // wrote beside it stays
+    for open in ["[Image #", "[Image:"] {
+        while let Some(i) = out.find(open) {
+            match out[i..].find(']') {
+                Some(j) => out.replace_range(i..i + j + 1, ""),
+                None => break,
             }
         }
     }

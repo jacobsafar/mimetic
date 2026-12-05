@@ -1352,13 +1352,49 @@ pub fn title_of(text: &str) -> String {
     }
 }
 
-/// "[T3 Code: the agent in T3 thread X sent this message, not the user.] Do the art" → "Do the art"
+/// The message under a relay's wrapping: "[T3 Code: the agent in T3 thread X sent this message,
+/// not the user.] Do the art" → "Do the art"; the same for "Another Claude session sent a
+/// message:", "Delegated task node:…" header lines and a <relay>/<cross-session-message> tag.
 pub fn strip_relay_tag(text: &str) -> &str {
-    let t = text.trim_start();
+    let mut t = text.trim_start();
     if t.starts_with('[')
         && let Some(i) = t.find(']')
     {
         return t[i + 1..].trim_start();
+    }
+    // "Delegated task node: <id>" is a line of its own
+    if t.starts_with("Delegated task node:") {
+        t = t.split_once('\n').map_or("", |(_, rest)| rest).trim_start();
+    }
+    // the header is its own line, or ends at its colon when the message shares its line
+    if t.starts_with("Another Claude session sent a message") {
+        let line = t.find('\n').unwrap_or(t.len());
+        let cut = t[..line].find(':').map_or(line, |c| c + 1);
+        t = t[cut..].trim_start();
+    }
+    for tag in ["relay", "cross-session-message", "agent-message"] {
+        let Some(rest) = t.strip_prefix(&format!("<{tag}")) else {
+            continue;
+        };
+        if !(rest.starts_with('>') || rest.starts_with(char::is_whitespace)) {
+            continue;
+        }
+        // the tag ends at the first '>' outside its quoted attributes
+        let mut quoted = false;
+        let end = rest.char_indices().find_map(|(i, c)| match c {
+            '"' => {
+                quoted = !quoted;
+                None
+            }
+            '>' if !quoted => Some(i),
+            _ => None,
+        });
+        if let Some(i) = end {
+            t = rest[i + 1..].trim();
+            if let Some(j) = t.rfind(&format!("</{tag}>")) {
+                t = t[..j].trim();
+            }
+        }
     }
     t
 }

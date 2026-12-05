@@ -393,6 +393,110 @@ fn coordinator_notes_are_relayed_not_yours() {
     assert!(!mimetic::transcript::is_relayed("Fix the export button"));
 }
 
+#[test]
+fn harness_notes_in_your_seat_are_never_your_asks() {
+    use mimetic::model::EventKind;
+    use mimetic::transcript::user_kind;
+    // not yours at all
+    for t in [
+        "Update on pull request #12 (https://github.com/you/acme/pull/12), which T3 Code is watching for you:\n- Checks failed\n\nLook into each item and act on it as your task requires.",
+        "Pull request #12 (https://github.com/you/acme/pull/12) was merged into main by you as 1a2b3c4, so T3 Code stopped watching it.",
+        "Continue where you left off. The other Claude account hit its usage limit, so this session was moved to this account; pick up the last task.",
+        "<scheduled-task name=\"daily\" file=\"/Users/you/.claude/scheduled-tasks/daily/SKILL.md\">\nAdd a summary of yesterday.\n</scheduled-task>",
+        "<ci-monitor-event>A check failed on PR #3. Fix the lint error.</ci-monitor-event>",
+        "<artifact-content-authored-by-others/>\nUpdate the page.",
+        "[Image: original 1320x2868, displayed at 921x2000. Multiply coordinates by 1.43 to map to original image.]",
+        "[Image #1]\n[Image #2]",
+        // a skill run with nothing typed after the command
+        "Base directory for this skill: /Users/you/acme/.claude/skills/verify\n\n# Verify\nRun the tests and fix what fails.",
+    ] {
+        assert!(user_kind(t).is_none(), "taken as yours: {t}");
+    }
+    // another agent's words: kept as relayed, never your to-dos
+    for t in [
+        "Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\">Add tests for the parser</cross-session-message>",
+        "Delegated task node:delegated-task:command%3Amcp%3Aabc\n\nAdd a dark mode toggle.",
+        "<relay from=\"coordinator\" session=\"s1\">Add the export button.</relay>",
+    ] {
+        assert!(
+            matches!(user_kind(t), Some(EventKind::Relayed { .. })),
+            "taken as yours: {t}"
+        );
+    }
+    // a pasted image doesn't hide what you wrote with it, on its line or the next; nor does a
+    // skill's instructions hide what you typed after the command
+    for (t, yours) in [
+        (
+            "[Image #1]\nmake the header sticky",
+            "make the header sticky",
+        ),
+        (
+            "[Image #1] the header overlaps, fix it",
+            "the header overlaps, fix it",
+        ),
+        (
+            "[Image #1]\n[Image #2] make these match",
+            "make these match",
+        ),
+        (
+            "<system-reminder>x</system-reminder>[Image #1] fix the padding",
+            "fix the padding",
+        ),
+        (
+            "Base directory for this skill: /Users/you/acme/.claude/skills/ship\n\n# Ship\nOpen a PR and merge it.\n\nARGUMENTS: add the export button",
+            "add the export button",
+        ),
+        // the harness's arguments line comes last; one in the skill's own text isn't it
+        (
+            "Base directory for this skill: /x\n\nUsage:\nARGUMENTS: the ticket id\nDo it.\n\nARGUMENTS: add export",
+            "add export",
+        ),
+    ] {
+        match user_kind(t) {
+            Some(EventKind::UserPrompt { text }) => assert_eq!(text, yours),
+            other => panic!("{t}: {other:?}"),
+        }
+    }
+    // another agent's message, without its wrapping
+    assert_eq!(
+        mimetic::engine::strip_relay_tag(
+            "Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\">Add tests for the parser</cross-session-message>"
+        ),
+        "Add tests for the parser"
+    );
+    assert_eq!(
+        mimetic::engine::strip_relay_tag(
+            "<relay from=\"coordinator\">Add the export button.</relay>"
+        ),
+        "Add the export button."
+    );
+    for (t, under) in [
+        (
+            "Another Claude session sent a message: add tests for the parser",
+            "add tests for the parser",
+        ),
+        (
+            "<agent-message from=\"a->b\">Add tests</agent-message>",
+            "Add tests",
+        ),
+        ("<relayed-x>hi", "<relayed-x>hi"),
+        (
+            "Another Claude session sent a message: add tests\nand docs",
+            "add tests\nand docs",
+        ),
+        (
+            "Delegated task node: n-42\nWrite the parser",
+            "Write the parser",
+        ),
+    ] {
+        assert_eq!(mimetic::engine::strip_relay_tag(t), under);
+    }
+    assert!(matches!(
+        user_kind("Fix the export button"),
+        Some(EventKind::UserPrompt { .. })
+    ));
+}
+
 #[tokio::test]
 async fn an_old_ledger_is_rechecked_and_the_feed_survives_a_restart() {
     let dir = tempfile::tempdir().unwrap();
@@ -685,6 +789,63 @@ async fn working_rules_already_in_the_ledger_are_cleared_once() {
             "Keep the old header"
         ]
     );
+}
+
+#[tokio::test]
+async fn asks_once_taken_from_harness_notes_are_forgotten_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = |line| mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        let note = l
+            .add_prompt(
+                "t",
+                "Update on pull request #7 (https://github.com/you/acme/pull/7), which T3 Code is watching for you:\n- Checks failed\n\nLook into each item and act on it as your task requires.",
+                &at(1),
+            )
+            .unwrap();
+        l.add_todo("t", note, "look into each item and act on it")
+            .unwrap();
+        let kept = l
+            .add_todo("t", note, "act on it as your task requires")
+            .unwrap();
+        l.mark_by_you(kept, false).unwrap();
+        // a whole skill message saved before only its arguments were
+        let skill = l
+            .add_prompt(
+                "t",
+                "Base directory for this skill: /x\n\nOpen a PR and merge it.\n\nARGUMENTS: add export",
+                &at(3),
+            )
+            .unwrap();
+        l.add_todo("t", skill, "open a PR and merge it").unwrap();
+        let mine = l.add_prompt("t", "add a dark mode toggle", &at(2)).unwrap();
+        l.add_todo("t", mine, "add a dark mode toggle").unwrap();
+    }
+    // a ledger from before version 6
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=5")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("t")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    // one you marked yourself stays; nothing else from T3's note does
+    assert_eq!(
+        left,
+        vec!["act on it as your task requires", "add a dark mode toggle"]
+    );
+    // the note stays only as the context of the to-do you kept
+    assert_eq!(e.ledger.prompts("t").unwrap().len(), 2);
 }
 
 fn engine_at(db: &std::path::Path) -> Engine {
