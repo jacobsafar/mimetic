@@ -153,7 +153,9 @@ pub fn merge(cfg: &Value, command: &str, events: &[&str]) -> Value {
                     .is_some_and(|c| c.contains(" hook --harness "));
                 if ours {
                     present = true;
-                    // an older install's timeout is brought up to date
+                    // an older install's command and timeout are brought up to date: a hook
+                    // left pointing at another copy of mimetic (an old build) runs old code
+                    h["command"] = json!(command);
                     h["timeout"] = json!(timeout_for(ev));
                 }
             }
@@ -216,6 +218,16 @@ mod tests {
             after["hooks"]["UserPromptSubmit"][0]["hooks"][0]["timeout"],
             HOOK_TIMEOUT
         );
+    }
+
+    #[test]
+    fn a_hook_pointing_at_another_copy_of_mimetic_is_moved_to_this_one() {
+        let old = "/Users/you/src/mimetic/target/release/mimetic hook --harness claude";
+        let new = "/Applications/Mimetic.app/Contents/MacOS/mimetic hook --harness claude";
+        let before = json!({"hooks": {"Stop": [{"hooks": [{"type": "command", "command": old, "timeout": 90}]}]}});
+        let after = merge(&before, new, &["Stop"]);
+        assert_eq!(after["hooks"]["Stop"].as_array().unwrap().len(), 1);
+        assert_eq!(after["hooks"]["Stop"][0]["hooks"][0]["command"], new);
     }
 
     #[test]
