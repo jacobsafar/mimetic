@@ -67,6 +67,9 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("Stop hook feedback:")
         || t.starts_with("Stop hook blocking error")
         || t.starts_with(crate::engine::SENT_MARK)
+        // Mimetic's own message, sent through T3 Code, under T3's "[T3 Code: …]" label
+        || (t.starts_with("[T3 Code:")
+            && crate::engine::strip_relay_tag(t).starts_with(crate::engine::SENT_MARK))
         // T3 Code's own notes: a PR it watches for you changed, or a chat moved to another account
         || (t.starts_with("Update on pull request #") && t.contains("which T3 Code is watching"))
         || (t.starts_with("Pull request #") && t.contains("T3 Code stopped watching"))

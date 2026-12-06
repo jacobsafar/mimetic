@@ -43,6 +43,8 @@ pub struct ThreadView {
     /// what Mimetic said as you at the agent's last stop, when it did. It reaches the agent as
     /// Stop hook feedback, which T3 Code and Claude Code don't show as a message from you.
     pub spoke: Option<Verdict>,
+    /// it went into the chat as a T3 Code message, not as Stop hook feedback
+    pub spoke_in_t3: bool,
     pub verdicts: Vec<Verdict>,
     pub seen: Vec<Seen>,
     /// the thread that started this one, when it's a sub-agent
@@ -139,6 +141,13 @@ fn view(
         .filter(|v| v.kind == "nudged")
         .filter(|_| t.state != "working" && t.state != "needs_you")
         .cloned();
+    // T3 took it: recorded right after it was said
+    let spoke_in_t3 = spoke.is_some()
+        && t.verdicts
+            .iter()
+            .rev()
+            .take_while(|v| v.kind != "nudged")
+            .any(|v| v.kind == "sent_in_t3");
     let (state, why) = if t.state == "needs_you" {
         (
             "needs_you",
@@ -171,7 +180,9 @@ fn view(
                 "The agent stopped with {} to-do{} open. {}",
                 open.len(),
                 if open.len() == 1 { "" } else { "s" },
-                if spoke.is_some() {
+                if spoke_in_t3 {
+                    "Mimetic spoke up as you, as a message in the chat (T3 Code marks it as sent through its tools, not typed by you)."
+                } else if spoke.is_some() {
                     "Mimetic spoke up as you, and the agent got it as Stop hook feedback (your chat shows it as a hook note, not as your message)."
                 } else {
                     "Mimetic would speak up."
@@ -235,6 +246,7 @@ fn view(
             })
         },
         spoke,
+        spoke_in_t3,
         verdicts: t.verdicts.iter().rev().take(5).cloned().collect(),
         id: t.id,
         title,

@@ -30,6 +30,9 @@ pub struct Engine {
     pub t3: HashMap<String, crate::t3::T3Thread>,
     /// sub-agents already read again once (see `catch_up`)
     reread: HashSet<String>,
+    /// chats Mimetic just spoke in through T3 Code: their next stop is the agent's answer, the
+    /// same as a stop right after the Stop hook spoke
+    pub spoke_in_t3: HashSet<String>,
     /// the last answer to /api/state per (days, all), with what it was built from (see `state_key`)
     pub state_cache: HashMap<(i64, bool), (StateKey, Instant, Value)>,
     /// bumped whenever T3 Code's titles are reloaded
@@ -150,22 +153,26 @@ pub struct Nudge {
     pub thread: String,
     pub remaining: Vec<String>,
     pub draft: String,
-    /// true when you let Mimetic send it: the Stop hook hands it to the agent as your message
+    /// true when you let Mimetic send it: as a T3 Code message, or through the Stop hook
     pub send: bool,
 }
 
-/// The first line of everything Mimetic sends into a chat. The agent gets it as Stop hook
-/// feedback, which T3 Code and Claude Code show as a hook note, not as a message from you, so
-/// the line says who it's from.
+/// The first line of everything Mimetic sends into a chat. In a T3 Code chat it arrives as a
+/// message (T3 labels it as sent through its tools); elsewhere the agent gets it as Stop hook
+/// feedback, shown as a hook note. Either way it isn't from you, so the line says who it's from.
 pub const SENT_MARK: &str = "[Mimetic, speaking for you]";
 
 impl Nudge {
+    /// The message as the agent gets it.
+    pub fn message(&self) -> String {
+        format!("{SENT_MARK}\n{}", self.draft)
+    }
+
     /// What the Stop hook prints so Claude Code or Codex keeps going with the nudge as its next
     /// instruction. None when the nudge is only a draft.
     pub fn hook_reply(&self) -> Option<Value> {
-        self.send.then(|| {
-            serde_json::json!({"decision": "block", "reason": format!("{SENT_MARK}\n{}", self.draft)})
-        })
+        self.send
+            .then(|| serde_json::json!({"decision": "block", "reason": self.message()}))
     }
 }
 
@@ -206,6 +213,7 @@ impl Engine {
             counts: HashMap::new(),
             t3: HashMap::new(),
             reread: HashSet::new(),
+            spoke_in_t3: HashSet::new(),
             replies: HashMap::new(),
             state_cache: HashMap::new(),
             t3_gen: 0,
@@ -342,6 +350,8 @@ impl Engine {
         self.expire();
         let (verdict, todo): (&'static str, Option<i64>) = match &ev.kind {
             EventKind::UserPrompt { text } => {
+                // you spoke: the next stop answers you, not Mimetic
+                self.spoke_in_t3.remove(&tid);
                 self.ledger.set_title(&tid, &title_of(text), "you")?;
                 let added = self
                     .add_todos(&tid, text, &ev.at, Some(ev.timestamp.clone()))
@@ -1158,10 +1168,11 @@ impl Engine {
         if event == "Stop" && !sid.is_empty() {
             // never right after Mimetic spoke (the agent stopping again is its answer; you take
             // it from there)
-            let again = payload
+            let hook_spoke = payload
                 .get("stop_hook_active")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
+            let again = self.spoke_in_t3.remove(&sid) || hook_spoke;
             let watched = self.ledger.watched()?.contains(&sid);
             // sent only into a chat with a drop on it and sending switched on
             let sending = watched && !again && self.ledger.sending()?.contains(&sid);

@@ -187,6 +187,8 @@ async fn on_hook(
         .and_then(Value::as_str)
         .unwrap_or("")
         .to_string();
+    // right after Mimetic spoke through T3 nothing can be sent, so the judge isn't waited for
+    let again = again || s.lock().await.spoke_in_t3.contains(&sid);
     if stop && !again && !sid.is_empty() && mimetic::judge_cli::judge_on().is_some() {
         let due = {
             let mut e = s.lock().await;
@@ -225,6 +227,33 @@ async fn on_hook(
         Ok(Some(n)) => {
             let what = if n.send { "nudged" } else { "would nudge" };
             eprintln!("mimetic: {what} {}: {}", n.thread, n.draft);
+            // a T3 Code chat gets it as a message, its next turn; the chat stops as it meant to.
+            // If T3 can't take it, the Stop hook says it instead
+            // (a chat you started, not a sub-agent's or an archived one)
+            let t3 = n
+                .send
+                .then(|| {
+                    e.t3.get(&n.thread)
+                        .filter(|t| !t.subagent && !t.archived)
+                        .map(|t| t.thread_id.clone())
+                })
+                .flatten();
+            if let Some(tid) = t3 {
+                drop(e);
+                match mimetic::t3::send(&tid, &n.message()).await {
+                    Ok(sent) => {
+                        // no answer in time: T3 may have taken it, so the hook doesn't say it too
+                        if sent == mimetic::t3::Sent::Unknown {
+                            eprintln!("mimetic: T3 Code didn't confirm the send to {tid}");
+                        }
+                        let mut e = s.lock().await;
+                        e.spoke_in_t3.insert(n.thread.clone());
+                        let _ = e.ledger.verdict(&n.thread, "sent_in_t3", &tid);
+                        return Json(json!({"would_nudge": n, "sent_in_t3": tid}));
+                    }
+                    Err(err) => eprintln!("mimetic: couldn't send through T3 Code: {err:#}"),
+                }
+            }
             Json(json!({"would_nudge": n, "reply": n.hook_reply()}))
         }
         Ok(None) => Json(json!({})),
@@ -679,7 +708,7 @@ const STOP_WAIT: u64 = 80;
 const _: () = assert!(STOP_WAIT < mimetic::hooks::STOP_HOOK_TIMEOUT);
 /// How long the judge may take at a stop before the agent is let go unchecked.
 const JUDGE_AT_STOP: u64 = 70;
-const _: () = assert!(JUDGE_AT_STOP < STOP_WAIT);
+const _: () = assert!(JUDGE_AT_STOP + mimetic::t3::SEND_WAIT < STOP_WAIT);
 
 /// Never fails: if the daemon is down, the hook is a no-op. It waits for the daemon only at a
 /// Stop, where the answer can be a nudge you let Mimetic send into that chat.
