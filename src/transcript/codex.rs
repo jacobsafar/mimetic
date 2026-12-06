@@ -196,3 +196,23 @@ fn stem_id(path: &str) -> String {
         stem
     }
 }
+
+/// Whether a Codex transcript ends mid-turn: its last task event is a start, not a finish or an
+/// abort. None when it has no task events.
+pub fn mid_turn(path: &str) -> Option<bool> {
+    let text = super::claude::tail(path, 512 * 1024)?;
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if v.get("type").and_then(Value::as_str) != Some("event_msg") {
+            continue;
+        }
+        match v.pointer("/payload/type").and_then(Value::as_str) {
+            Some("task_started") => return Some(true),
+            Some("task_complete") | Some("turn_aborted") => return Some(false),
+            _ => continue,
+        }
+    }
+    None
+}

@@ -1961,3 +1961,216 @@ fn near_the_size_limit_a_longer_judge_reason_still_isnt_a_new_nudge() {
         "the same asks went out again"
     );
 }
+
+#[tokio::test]
+async fn while_its_helpers_are_still_working_a_stop_isnt_nudged() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "I started a helper on the cache; I'll check its work when it reports back.",
+    );
+    let mut e = engine();
+    let helper = dir.path().join("agent-x.jsonl");
+    let call = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"cargo test"}}]}});
+    let result = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]}});
+    let done = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"The cache is in."}]}});
+    std::fs::write(&helper, format!("{call}\n{result}\n")).unwrap();
+    let now = chrono::Utc::now().to_rfc3339();
+    e.ledger
+        .upsert_thread(
+            "ask/agent-x",
+            "claude",
+            None,
+            Some(&helper.to_string_lossy()),
+            Some(&now),
+        )
+        .unwrap();
+    assert_eq!(
+        mimetic::transcript::claude::mid_turn(&helper.to_string_lossy()),
+        Some(true)
+    );
+    assert!(e.helpers_busy("ask"));
+    assert!(
+        e.on_hook(Harness::Claude, &stop_in(&path))
+            .await
+            .unwrap()
+            .is_none(),
+        "nudged while its helper was mid-task"
+    );
+    // the helper finished: the next stop is checked as usual
+    std::fs::write(&helper, format!("{call}\n{result}\n{done}\n")).unwrap();
+    assert!(!e.helpers_busy("ask"));
+    assert!(
+        e.on_hook(Harness::Claude, &stop_in(&path))
+            .await
+            .unwrap()
+            .is_some()
+    );
+    // a helper quiet for half an hour is gone, whatever its transcript says
+    std::fs::write(&helper, format!("{call}\n")).unwrap();
+    let old = (chrono::Utc::now() - chrono::Duration::minutes(40)).to_rfc3339();
+    e.ledger
+        .upsert_thread("ask/agent-x", "claude", None, None, Some(&old))
+        .unwrap();
+    assert!(!e.helpers_busy("ask"));
+}
+
+#[test]
+fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
+    let at = |line| mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt(
+            "t",
+            "add a dark mode toggle and fix the scroll jump",
+            &at(1),
+        )
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .set_prompt_at(p, &chrono::Utc::now().to_rfc3339())
+        .unwrap();
+    let dark = e
+        .ledger
+        .add_todo("t", Some(p), "add a dark mode toggle")
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "fix the scroll jump")
+        .unwrap();
+    assert!(e.on_stop("t").unwrap().is_some());
+    // one closing isn't news
+    e.ledger.mark(dark, "done", None).unwrap();
+    assert!(e.on_stop("t").unwrap().is_none());
+    // an ask it didn't name, minutes later, waits
+    e.ledger
+        .add_todo("t", Some(p), "rename the settings tab")
+        .unwrap();
+    assert!(e.on_stop("t").unwrap().is_none());
+    // you spoke since: it's said again
+    let q = e
+        .ledger
+        .add_prompt("t", "also keep the old icon", &at(2))
+        .unwrap()
+        .unwrap();
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
+    e.ledger.set_prompt_at(q, &later).unwrap();
+    assert!(e.on_stop("t").unwrap().is_some());
+}
+
+#[tokio::test]
+async fn a_helper_that_was_killed_or_finished_elsewhere_isnt_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(dir.path(), "The cache is in.");
+    let e = engine();
+    e.ledger
+        .upsert_thread("ask", "claude", None, Some(&path), None)
+        .unwrap();
+    let now = chrono::Utc::now();
+    let helper = |id: &str, harness: &str, body: String| {
+        let p = dir.path().join(format!("{id}.jsonl"));
+        std::fs::write(&p, body).unwrap();
+        e.ledger
+            .upsert_thread(
+                &format!("ask/{id}"),
+                harness,
+                None,
+                Some(&p.to_string_lossy()),
+                Some(&now.to_rfc3339()),
+            )
+            .unwrap();
+        p
+    };
+    // killed while a command ran: its transcript stops on the tool result
+    let result = serde_json::json!({"type":"user","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]}});
+    helper("agent-k1", "claude", format!("{result}\n"));
+    assert!(e.helpers_busy("ask"));
+    let report = serde_json::json!({"type":"user","timestamp":(now + chrono::Duration::seconds(2)).to_rfc3339(),"message":{"role":"user","content":"<task-notification>\n<task-id>k1</task-id>\n<status>killed</status>\n<summary>Agent \"Cache\" was stopped</summary>\n</task-notification>"}});
+    let mut parent = std::fs::read_to_string(&path).unwrap();
+    parent.push_str(&format!("{report}\n"));
+    std::fs::write(&path, parent).unwrap();
+    assert!(!e.helpers_busy("ask"), "a killed helper still counted");
+    // resumed after an earlier report: a request log repeating that report later isn't news
+    let earlier = serde_json::json!({"type":"user","timestamp":(now - chrono::Duration::minutes(5)).to_rfc3339(),"message":{"role":"user","content":"<task-notification>\n<task-id>r1</task-id>\n<status>completed</status>\n</task-notification>"}});
+    let replay = serde_json::json!({"type":"api-request-blob","timestamp":(now + chrono::Duration::seconds(3)).to_rfc3339(),"message":{"role":"user","content":"<task-notification>\n<task-id>r1</task-id>\n<status>completed</status>\n</task-notification>"}});
+    let mut parent = std::fs::read_to_string(&path).unwrap();
+    parent.push_str(&format!("{earlier}\n{replay}\n"));
+    std::fs::write(&path, parent).unwrap();
+    let call = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":null,"content":[{"type":"tool_use","id":"2","name":"Bash","input":{"command":"cargo build"}}]}});
+    let r = helper("agent-r1", "claude", format!("{call}\n"));
+    assert!(e.helpers_busy("ask"), "a resumed helper counted as done");
+    std::fs::remove_file(r).unwrap();
+    // a reply that hit a limit or failed isn't a tool call: it's over
+    let failed = serde_json::json!({"type":"assistant","message":{"role":"assistant","stop_reason":"stop_sequence","model":"<synthetic>","content":[{"type":"text","text":"API Error"}]}});
+    let p = helper("agent-f1", "claude", format!("{failed}\n"));
+    assert_eq!(
+        mimetic::transcript::claude::mid_turn(&p.to_string_lossy()),
+        Some(false)
+    );
+    assert!(!e.helpers_busy("ask"));
+    // a Codex helper works from its task start to its task end
+    let ev = |t: &str| serde_json::json!({"type":"event_msg","payload":{"type":t}});
+    let c = helper("codex-1", "codex", format!("{}\n", ev("task_started")));
+    assert!(e.helpers_busy("ask"));
+    std::fs::write(
+        &c,
+        format!("{}\n{}\n", ev("task_started"), ev("task_complete")),
+    )
+    .unwrap();
+    assert!(!e.helpers_busy("ask"));
+}
+
+#[tokio::test]
+async fn a_new_ask_is_said_once_the_last_nudge_is_15_minutes_old() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = |line| mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line,
+    };
+    let mut e = engine_at(&db);
+    let p = e
+        .ledger
+        .add_prompt("t", "fix the scroll jump", &at(1))
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "fix the scroll jump")
+        .unwrap();
+    assert!(e.on_stop("t").unwrap().is_some());
+    e.ledger
+        .add_todo("t", Some(p), "rename the settings tab")
+        .unwrap();
+    assert!(e.on_stop("t").unwrap().is_none());
+    let old = (chrono::Utc::now() - chrono::Duration::minutes(20)).to_rfc3339();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE verdicts SET at=?1", [old])
+        .unwrap();
+    assert!(e.on_stop("t").unwrap().is_some());
+}
+
+#[test]
+fn a_draft_from_before_you_turned_sending_on_doesnt_count_as_said() {
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt("t", "fix the scroll jump", &at)
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "fix the scroll jump")
+        .unwrap();
+    // drafted while sending was off
+    assert!(e.on_stop("t").unwrap().is_some());
+    assert!(e.on_stop("t").unwrap().is_none());
+    // sending on: nothing was sent yet, so it goes
+    assert!(e.on_stop_sending("t", true).unwrap().is_some());
+}

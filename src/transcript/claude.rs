@@ -121,6 +121,78 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
     }
 }
 
+/// The last `bytes` of a file, as text (the first line may be cut).
+pub fn tail(path: &str, bytes: u64) -> Option<String> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut f = std::fs::File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    f.seek(SeekFrom::Start(len.saturating_sub(bytes))).ok()?;
+    let mut buf = Vec::new();
+    f.read_to_end(&mut buf).ok()?;
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Whether a Claude Code transcript ends mid-turn: on a tool call, or on a message (a tool result
+/// or a new instruction) the agent hasn't answered yet. A helper that finished, hit a limit or
+/// failed ends on a reply that isn't a tool call. None when the file holds no messages.
+pub fn mid_turn(path: &str) -> Option<bool> {
+    // a turn's last lines are near the end; one big tool result can push them back
+    let text = tail(path, 512 * 1024)?;
+    for line in text.lines().rev() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        match v.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let stop = v.pointer("/message/stop_reason").and_then(Value::as_str);
+                // a few tool calls are logged without a stop reason
+                let calls = v
+                    .pointer("/message/content")
+                    .and_then(Value::as_array)
+                    .is_some_and(|c| {
+                        c.iter()
+                            .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_use"))
+                    });
+                return Some(stop == Some("tool_use") || (stop.is_none() && calls));
+            }
+            Some("user") => return Some(true),
+            _ => continue,
+        }
+    }
+    None
+}
+
+/// The last report a background helper sent its parent (`<task-notification>` with its task id
+/// in the parent's transcript): its status ("completed", "killed", …) and when it arrived.
+pub fn last_report(parent: &str, task_id: &str) -> Option<(String, String)> {
+    let text = tail(parent, 4 * 1024 * 1024)?;
+    let needle = format!("<task-id>{task_id}</task-id>");
+    // only where it arrived: a request log replays old reports under each new call's time
+    let (line, v) = text
+        .lines()
+        .rev()
+        .filter(|l| l.contains(&needle))
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            matches!(
+                v.get("type").and_then(Value::as_str),
+                Some("user") | Some("queue-operation")
+            )
+            .then_some((l, v))
+        })?;
+    let after = &line[line.rfind(&needle)?..];
+    // this report only, not the next one on the line
+    let report = after.split("</task-notification>").next()?;
+    let status = report
+        .split_once("<status>")?
+        .1
+        .split_once("</status>")?
+        .0
+        .to_string();
+    let at = v.get("timestamp")?.as_str()?.to_string();
+    Some((status, at))
+}
+
 fn block_text(c: Option<&Value>) -> String {
     match c {
         Some(Value::String(s)) => s.clone(),

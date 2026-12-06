@@ -343,7 +343,9 @@ impl Engine {
         let (verdict, todo): (&'static str, Option<i64>) = match &ev.kind {
             EventKind::UserPrompt { text } => {
                 self.ledger.set_title(&tid, &title_of(text), "you")?;
-                let added = self.add_todos(&tid, text, &ev.at).await?;
+                let added = self
+                    .add_todos(&tid, text, &ev.at, Some(ev.timestamp.clone()))
+                    .await?;
                 self.stats.kept += 1;
                 (if added > 0 { "to-dos" } else { "kept" }, None)
             }
@@ -352,7 +354,9 @@ impl Engine {
                 // thread's to-dos (a sub-agent's job), never yours
                 self.ledger
                     .set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
-                let added = self.add_todos(&tid, strip_relay_tag(text), &ev.at).await?;
+                let added = self
+                    .add_todos(&tid, strip_relay_tag(text), &ev.at, None)
+                    .await?;
                 self.stats.dropped += 1;
                 (if added > 0 { "to-dos" } else { "brief" }, None)
             }
@@ -494,6 +498,12 @@ impl Engine {
 
     /// The agent tried to stop. Decide whether the user would push back, and draft what they'd say.
     pub fn on_stop(&mut self, thread: &str) -> Result<Option<Nudge>> {
+        self.on_stop_sending(thread, false)
+    }
+
+    /// The same, for a chat Mimetic may speak in (`sending`): what counts as already said is the
+    /// last nudge it sent there, not a draft from before you turned sending on.
+    pub fn on_stop_sending(&mut self, thread: &str, sending: bool) -> Result<Option<Nudge>> {
         let todos = self.ledger.todos(thread)?;
         if todos.is_empty() {
             return Ok(None);
@@ -512,16 +522,23 @@ impl Engine {
         }
         let draft = draft_for(&open);
         self.ledger.set_state(thread, "would_nudge")?;
-        // say it once; the same asks again with nothing changed is noise (the judge rewording
-        // what it sees isn't a change)
+        // say it once. Asks closing or the judge rewording what it sees aren't news: it's said
+        // again after you speak, or for an ask it didn't name, and then not within minutes
+        let said = if sending { "nudged" } else { "would_nudge" };
         let last = self
             .ledger
             .verdicts(thread)?
             .into_iter()
             .rev()
-            .find(|v| v.kind == "would_nudge");
-        if last.is_some_and(|v| asks_in(&v.detail) == asks_in(&draft)) {
-            return Ok(None);
+            .find(|v| v.kind == said);
+        if let Some(v) = last {
+            let before = ask_lines(&v.detail);
+            let new_ask = ask_lines(&draft).iter().any(|a| !before.contains(a));
+            let spoke = self.ledger.you_spoke_since(thread, &v.at)?;
+            let recent = minutes_since(&v.at).is_none_or(|m| m < REPEAT_AFTER_MIN);
+            if !spoke && (!new_ask || recent) {
+                return Ok(None);
+            }
         }
         self.ledger.verdict(thread, "would_nudge", &draft)?;
         Ok(Some(Nudge {
@@ -533,9 +550,20 @@ impl Engine {
     }
 
     /// The asks in a message become the thread's to-dos (once per message). Returns how many.
-    async fn add_todos(&mut self, tid: &str, text: &str, at: &Pointer) -> Result<usize> {
+    /// `yours` is Some(transcript time) for a message you typed, None for another agent's brief.
+    async fn add_todos(
+        &mut self,
+        tid: &str,
+        text: &str,
+        at: &Pointer,
+        yours: Option<Option<String>>,
+    ) -> Result<usize> {
         let mut added = 0;
         if let Some(pid) = self.ledger.add_prompt(tid, text, at)? {
+            // a message without a time (older Codex lines) can't say it came after a nudge
+            if let Some(Some(ts)) = yours {
+                self.ledger.set_prompt_at(pid, &ts)?;
+            }
             let existing: Vec<String> = self
                 .ledger
                 .todos(tid)?
@@ -575,6 +603,39 @@ impl Engine {
         out.sort();
         out.dedup();
         out
+    }
+
+    /// Whether a sub-agent this thread started is still working: its transcript ends mid-turn
+    /// and, for a Claude Code helper, it hasn't since reported back to this thread as finished or
+    /// killed. One whose state can't be read, or that's been quiet for half an hour, isn't.
+    pub fn helpers_busy(&self, id: &str) -> bool {
+        let parent = self.ledger.transcript_of(id).ok().flatten().map(|(p, _)| p);
+        self.children(id).iter().any(|c| {
+            let Ok(Some((Some(last), harness))) = self.ledger.last_event_of(c) else {
+                return false;
+            };
+            if minutes_since(&last).is_none_or(|m| m >= 30) {
+                return false;
+            }
+            let Some((path, _)) = self.ledger.transcript_of(c).ok().flatten() else {
+                return false;
+            };
+            let mid = match harness.as_str() {
+                "claude" => crate::transcript::claude::mid_turn(&path),
+                "codex" => crate::transcript::codex::mid_turn(&path),
+                _ => None,
+            };
+            if mid != Some(true) {
+                return false;
+            }
+            // killed, or failed on an error: its transcript stops mid-turn, but it told the
+            // parent it's over
+            let reported = c
+                .rsplit_once("/agent-")
+                .zip(parent.as_deref())
+                .and_then(|((_, task), p)| crate::transcript::claude::last_report(p, task));
+            !reported.is_some_and(|(status, at)| status != "running" && after(&at, &last))
+        })
     }
 
     /// The thread that started this one, if it's a sub-agent.
@@ -1128,7 +1189,15 @@ impl Engine {
                     asked = Some(q);
                 }
             }
-            let mut n = match self.on_stop(&sid)? {
+            // it stopped to wait for its helpers, not because it's done: they report back and
+            // it stops again, and that's when the list is checked
+            if !again && self.helpers_busy(&sid) {
+                return match asked {
+                    Some(q) => self.wait_for_you(&sid, &q),
+                    None => Ok(None),
+                };
+            }
+            let mut n = match self.on_stop_sending(&sid, sending)? {
                 Some(n) => n,
                 // the nudge was already said: the question is yours
                 None => {
@@ -1283,8 +1352,39 @@ pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
 
 const SEE: &str = "what I see: ";
 
-/// A nudge without its "what I see" lines: the asks themselves, to tell whether it says anything
-/// new.
+/// A nudge already said is said again, without you speaking, only this long after.
+const REPEAT_AFTER_MIN: i64 = 15;
+
+/// Whether RFC 3339 time `a` is at or after `b`.
+fn after(a: &str, b: &str) -> bool {
+    match (
+        chrono::DateTime::parse_from_rfc3339(a),
+        chrono::DateTime::parse_from_rfc3339(b),
+    ) {
+        (Ok(a), Ok(b)) => a >= b,
+        _ => false,
+    }
+}
+
+/// The asks a nudge names, one per to-do, without your words or what Mimetic saw.
+fn ask_lines(draft: &str) -> Vec<&str> {
+    draft
+        .lines()
+        .filter_map(|l| {
+            l.strip_prefix("- ")
+                .or_else(|| l.strip_prefix("did this get done? "))
+        })
+        .map(str::trim)
+        .collect()
+}
+
+/// Whole minutes since an RFC 3339 time; None when it doesn't parse.
+fn minutes_since(at: &str) -> Option<i64> {
+    let t = chrono::DateTime::parse_from_rfc3339(at).ok()?;
+    Some((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_minutes())
+}
+
+/// A nudge without its "what I see" lines: the asks themselves and your words.
 pub fn asks_in(draft: &str) -> String {
     draft
         .lines()
