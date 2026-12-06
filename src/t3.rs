@@ -105,3 +105,59 @@ pub fn read_from(db: &Connection) -> Result<HashMap<String, T3Thread>> {
     }
     Ok(out)
 }
+
+/// T3 Code's command-line tool: `MIMETIC_T3_CLI`, else the one T3 installs in ~/.local/bin, else
+/// `t3` on the PATH (an app started from Finder has a short PATH).
+fn cli() -> PathBuf {
+    if let Some(p) = std::env::var_os("MIMETIC_T3_CLI") {
+        return p.into();
+    }
+    let local = dirs::home_dir().unwrap_or_default().join(".local/bin/t3");
+    if local.exists() { local } else { "t3".into() }
+}
+
+/// How long a send may take, in seconds. It runs inside a Stop hook after the judge's own wait,
+/// so the two stay under the hook's limit.
+pub const SEND_WAIT: u64 = 8;
+
+/// What became of a send.
+#[derive(Debug, PartialEq)]
+pub enum Sent {
+    /// T3 Code took it
+    Yes,
+    /// the tool didn't answer in time; T3 may still have taken it, so it isn't said again
+    Unknown,
+}
+
+/// Post a message into a T3 Code thread as its next turn (`t3 thread send`). A thread that's
+/// still working gets it when the turn ends; nothing is interrupted. T3 labels it as sent
+/// through its tools. An error means it surely wasn't sent: the tool didn't start or said no.
+pub async fn send(thread_id: &str, text: &str) -> Result<Sent> {
+    use tokio::io::AsyncWriteExt;
+    let mut child = tokio::process::Command::new(cli())
+        .args(["thread", "send", thread_id, "-"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()?;
+    let mut stdin = child.stdin.take();
+    let run = async move {
+        if let Some(stdin) = stdin.as_mut() {
+            stdin.write_all(text.as_bytes()).await?;
+        }
+        drop(stdin);
+        anyhow::Ok(child.wait_with_output().await?)
+    };
+    let Ok(out) = tokio::time::timeout(std::time::Duration::from_secs(SEND_WAIT), run).await else {
+        return Ok(Sent::Unknown);
+    };
+    let out = out?;
+    if !out.status.success() {
+        anyhow::bail!(
+            "t3 thread send failed: {}",
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    Ok(Sent::Yes)
+}

@@ -44,9 +44,10 @@ struct ThreadInfo: Decodable {
     let send: Bool?
     /// answers Mimetic gave (or would give) when the agent stopped to ask, newest first
     let decisions: [Decision]?
-    /// what Mimetic last said as you in this chat. The agent gets it as Stop hook feedback,
-    /// which the chat shows as a hook note, so the drop says it too.
+    /// what Mimetic last said as you in this chat: a message in a T3 Code chat (`spoke_in_t3`),
+    /// elsewhere Stop hook feedback the chat shows as a hook note, so the drop says it too.
     let spoke: Spoken?
+    let spoke_in_t3: Bool?
 }
 struct Spoken: Decodable { let at: String; let detail: String }
 
@@ -1171,7 +1172,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             i.representedObject = act
             i.state = on ? .on : .off
             if act === send {
-                i.toolTip = "When the agent stops with to-dos still open, Mimetic sends the nudge as you (Claude Code and Codex, through their Stop hook). Questions the agent asks wait for you. Off until you turn it on."
+                i.toolTip = "When the agent stops with to-dos still open, Mimetic sends the nudge as you: a message in a T3 Code chat running Claude, otherwise through Claude Code's or Codex's Stop hook. Questions the agent asks wait for you. Off until you turn it on."
             }
             m.addItem(i)
         }
@@ -1222,8 +1223,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         }
     }
 
-    /// When Mimetic sends something into a chat, its drop says so for a few seconds: the chat
-    /// itself shows it only as a hook note. What it sent before this app started isn't shown.
+    /// When Mimetic sends something into a chat, its drop says so for a few seconds (outside T3
+    /// Code the chat itself shows it only as a hook note). What it sent before this app started isn't shown.
     func showNewlySpoken() {
         let first = !spokePrimed
         spokePrimed = true
@@ -1539,7 +1540,9 @@ struct Card: View {
                         .fixedSize(horizontal: false, vertical: true)
                         .padding(8)
                         .background(RoundedRectangle(cornerRadius: 8).fill(Color.blue.opacity(0.12)))
-                    Text("The agent got this as Stop hook feedback, so \(t.app) shows it as a hook note starting “[Mimetic, speaking for you]”, not as your message.")
+                    Text(t.spoke_in_t3 == true
+                         ? "It went into the chat as a message starting “[Mimetic, speaking for you]”. T3 Code marks it as sent through its tools, not typed by you."
+                         : "The agent got this as Stop hook feedback, so \(t.app) shows it as a hook note starting “[Mimetic, speaking for you]”, not as your message.")
                         .font(.caption2).foregroundColor(.secondary).fixedSize(horizontal: false, vertical: true)
                 }
                 if let draft = t.draft, t.state != "done", !(t.spoke?.detail.hasSuffix(draft) ?? false) {

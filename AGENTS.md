@@ -12,8 +12,9 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
 1. **Read-only by default.** Mimetic never types into a chat and never writes another app's data.
    T3 Code's database is opened with `mode=ro`. The one exception is opt-in, per chat (or, with
    "Watch new T3 threads automatically" turned on, for each T3 thread started after that): with
-   "Speak for me in this chat" on, Mimetic's Stop hook returns your next message (the nudge about
-   open to-dos), never right after Mimetic spoke (`stop_hook_active`), never while the chat's
+   "Speak for me in this chat" on, Mimetic sends your next message (the nudge about open to-dos):
+   into a T3 Code chat running Claude through `t3 thread send`, otherwise as the Stop hook's reply. Never right
+   after Mimetic spoke (`stop_hook_active`, or the stop after a T3 send), never while the chat's
    sub-agents are still working, and the same asks only once until the person writes again (a new
    ask waits 15 minutes). When the agent stops to ask
    you something, Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to

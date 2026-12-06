@@ -2174,3 +2174,106 @@ fn a_draft_from_before_you_turned_sending_on_doesnt_count_as_said() {
     // sending on: nothing was sent yet, so it goes
     assert!(e.on_stop_sending("t", true).unwrap().is_some());
 }
+
+#[test]
+fn mimetics_own_message_sent_through_t3_is_never_your_ask_or_a_brief() {
+    use mimetic::model::EventKind;
+    use mimetic::transcript::user_kind;
+    let m = "[T3 Code: this message came through T3 Code's tools, not from the user typing in this chat.]\n\n[Mimetic, speaking for you]\ndid this get done? add a dark mode toggle\nif not, can you finish it?";
+    assert_eq!(user_kind(m), None);
+    // another agent's message through T3 is still a brief
+    assert!(matches!(
+        user_kind(
+            "[T3 Code: the agent in T3 thread x sent this message, not the user.] Add the export button."
+        ),
+        Some(EventKind::Relayed { .. })
+    ));
+}
+
+#[tokio::test]
+async fn a_message_goes_into_a_t3_thread_through_t3s_own_tool() {
+    let dir = tempfile::tempdir().unwrap();
+    let log = dir.path().join("sent.txt");
+    let cli = dir.path().join("t3");
+    std::fs::write(
+        &cli,
+        format!(
+            "#!/bin/sh\necho \"$@\" > '{0}'\ncat >> '{0}'\n",
+            log.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&cli, std::os::unix::fs::PermissionsExt::from_mode(0o755)).unwrap();
+    // SAFETY: no other test reads this variable
+    unsafe { std::env::set_var("MIMETIC_T3_CLI", &cli) };
+    // another test's process can briefly hold a just-written script open ("text file busy")
+    let mut sent = None;
+    for _ in 0..20 {
+        if let Ok(x) = mimetic::t3::send(
+            "thread-7",
+            "[Mimetic, speaking for you]\ndid this get done?",
+        )
+        .await
+        {
+            sent = Some(x);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert_eq!(sent, Some(mimetic::t3::Sent::Yes));
+    assert_eq!(
+        std::fs::read_to_string(&log).unwrap(),
+        "thread send thread-7 -\n[Mimetic, speaking for you]\ndid this get done?"
+    );
+    // a failing tool is an error, so the Stop hook says it instead
+    std::fs::write(&cli, "#!/bin/sh\necho 'no such thread' >&2\nexit 1\n").unwrap();
+    let mut err = String::new();
+    for _ in 0..20 {
+        err = mimetic::t3::send("thread-7", "x")
+            .await
+            .unwrap_err()
+            .to_string();
+        if err.contains("no such thread") {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(err.contains("no such thread"), "{err}");
+    unsafe { std::env::remove_var("MIMETIC_T3_CLI") };
+}
+
+#[tokio::test]
+async fn the_stop_after_mimetic_spoke_through_t3_is_the_agents_answer() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(dir.path(), "The cache is in.");
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    // your message was read long before Mimetic spoke
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    e.spoke_in_t3.insert("ask".to_string());
+    // drafted at most, never sent
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none_or(|n| !n.send));
+    // only that one stop
+    assert!(e.spoke_in_t3.is_empty());
+    // and you writing clears it, so your next stop isn't taken for the agent's answer
+    e.spoke_in_t3.insert("ask".to_string());
+    let more = serde_json::json!({"type":"user","sessionId":"ask","cwd":"/Users/you/acme/cafe","timestamp":"2026-12-02T10:10:00Z","message":{"role":"user","content":"Also add a test for the cache"}});
+    let mut t = std::fs::read_to_string(&path).unwrap();
+    t.push_str(&format!("{more}\n"));
+    std::fs::write(&path, t).unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    assert!(e.spoke_in_t3.is_empty());
+    // a fresh chat: what goes out says it's from Mimetic
+    let mut f = engine();
+    f.ledger.set_watched(&["ask".to_string()]).unwrap();
+    f.ledger.set_sending("ask", true).unwrap();
+    let n = f
+        .on_hook(Harness::Claude, &stop_in(&path))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(n.send);
+    assert!(n.message().starts_with("[Mimetic, speaking for you]\n"));
+}
