@@ -506,7 +506,44 @@ fn ask(s: &str) -> Option<String> {
 /// at every save", "write only the one file below".
 pub fn is_rule(s: &str) -> bool {
     let al = s.to_lowercase();
-    al.starts_with("keep ")
+    let al = al.trim_end_matches(['.', '!', ' ']);
+    let words: Vec<&str> = al.split_whitespace().collect();
+    // what to leave be, said in a few words: "leave weather out", "leave out the weather tab",
+    // "leave the footer alone" (not "leave a comment explaining why the flag is left out")
+    let leave = words.first() == Some(&"leave")
+        && words.len() <= 6
+        && (words.get(1) == Some(&"out")
+            || (words.last() == Some(&"out")
+                // "leave a button to log out" is work
+                && !matches!(
+                    words.get(words.len().saturating_sub(2)),
+                    Some(&"opt") | Some(&"log") | Some(&"sign") | Some(&"check")
+                ))
+            || words.last() == Some(&"alone")
+            || al.ends_with(" as is")
+            || al.ends_with(" as it is"));
+    // the whole ask is the agent's own choice, which names nothing to check: "do your pick",
+    // "go with your recommendation", "your call"
+    let core = ["just ", "do ", "go with ", "use ", "take ", "pick "]
+        .iter()
+        .fold(al, |a, p| a.strip_prefix(p).unwrap_or(a));
+    let yours = [
+        "your pick",
+        "your call",
+        "your choice",
+        "your recommendation",
+        "your judgment",
+        "your judgement",
+        "what you suggested",
+        "what you recommend",
+        "what you recommended",
+        "what you think is best",
+        "whichever you think is best",
+    ]
+    .contains(&core);
+    leave
+        || yours
+        || al.starts_with("keep ")
         || al.starts_with("stay ")
         || [
             "your own ",

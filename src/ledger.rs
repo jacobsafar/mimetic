@@ -267,17 +267,14 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 6 {
+        if v >= 7 {
             return Ok((0, 0));
         }
-        if v == 5 {
-            let d = self.drop_not_yours()?;
-            self.db.execute_batch("PRAGMA user_version=6")?;
-            return Ok((d, 0));
-        }
-        if v == 4 {
+        // 4 to 6: since then rules to keep, deferring to the agent and helpers' reports (6) stopped
+        // being asks, and harness notes in your seat (5) stopped being yours
+        if (4..=6).contains(&v) {
             let d = self.drop_rules(reextract)? + self.drop_not_yours()?;
-            self.db.execute_batch("PRAGMA user_version=6")?;
+            self.db.execute_batch("PRAGMA user_version=7")?;
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -351,7 +348,7 @@ impl Ledger {
         tx.commit()?;
         dropped += self.drop_rules(reextract)?;
         dropped += self.drop_not_yours()?;
-        self.db.execute_batch("PRAGMA user_version=6")?;
+        self.db.execute_batch("PRAGMA user_version=7")?;
         Ok((dropped, reopened))
     }
 

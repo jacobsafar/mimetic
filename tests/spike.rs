@@ -2277,3 +2277,40 @@ async fn the_stop_after_mimetic_spoke_through_t3_is_the_agents_answer() {
     assert!(n.send);
     assert!(n.message().starts_with("[Mimetic, speaking for you]\n"));
 }
+
+#[test]
+fn what_to_leave_be_and_the_agents_own_pick_are_not_to_dos() {
+    use mimetic::extract::heuristic;
+    for p in [
+        "Leave weather out.",
+        "leave out the weather tab",
+        "Leave the footer alone",
+        "Sounds good. Do your pick.",
+        "Go with your recommendation",
+        "Do what you suggested",
+    ] {
+        assert!(heuristic(p, &[]).is_empty(), "{p}: {:?}", heuristic(p, &[]));
+    }
+    // real asks that only share words with those stay
+    for p in [
+        "Leave a comment on the PR explaining the change",
+        "Leave a note in the README about opting out of analytics",
+        "Retry your call to the API when it returns 401",
+        "Fix the crash in your callback handler",
+        "Use your pick of icon and add it to the toolbar",
+        "Implement what you suggested for the cache",
+        "Add a 'your choice' badge to the pricing card",
+        "Leave a comment explaining why the flag is left out",
+        "Leave a way to opt out",
+        "Leave a button to log out",
+    ] {
+        assert_eq!(heuristic(p, &[]), vec![p.to_string()], "{p}");
+    }
+}
+
+#[test]
+fn a_helper_reporting_back_is_not_your_ask_or_a_brief() {
+    use mimetic::transcript::user_kind;
+    let report = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"Customer test\" finished</summary>\n<result>Works. Fix: drop the old names from the descriptions.</result>\n</task-notification>";
+    assert_eq!(user_kind(report), None);
+}
