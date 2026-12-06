@@ -77,6 +77,8 @@ pub fn is_injected(text: &str) -> bool {
         // a scheduled task, CI watchers and artifact notes (a skill's instructions are handled in
         // user_kind: only what you typed after the command is yours)
         || t.starts_with("<scheduled-task")
+        // a helper reporting back: what it found or suggests is its report, not your ask
+        || t.starts_with("<task-notification")
         || t.starts_with("<ci-monitor-event")
         || t.starts_with("<artifact-content-authored-by-others")
 }
@@ -87,7 +89,6 @@ pub fn is_relayed(text: &str) -> bool {
     let t = text.trim_start();
     t.starts_with("[T3 Code:")
         || text.contains("sent this message, not the user")
-        || t.starts_with("<task-notification")
         || t.starts_with("<teammate-message")
         || t.starts_with("<subagent")
         // T3 Code's orchestrator briefs its sub-agents and hands context to new threads like this
