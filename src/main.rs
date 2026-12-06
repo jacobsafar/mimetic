@@ -804,7 +804,10 @@ async fn ingest(path: &str, harness: Option<String>, dry: bool, stop: bool) -> R
         for id in ids {
             match e.on_stop(&id)? {
                 Some(n) => println!("\nWould say as you in {}: \"{}\"", short(&id), n.draft),
-                None => println!("\n{}: nothing to say, all done or no to-dos.", short(&id)),
+                None => println!(
+                    "\n{}: nothing new to say (all done, no to-dos, or already said).",
+                    short(&id)
+                ),
             }
         }
     }

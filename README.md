@@ -14,7 +14,9 @@ PR, merge or deploy you didn't ask for.
 It is **read-only** unless you say otherwise: it never types into a chat. The one thing you can turn
 on, chat by chat, is letting it speak for you (right-click the drop > **Speak for me in this chat**).
 Then, when the agent stops with to-dos still open, Mimetic's Stop hook hands Claude Code or Codex
-your next message: the nudge. Never twice in a row. When the agent stops to ask you something,
+your next message: the nudge. Never twice in a row, never while its sub-agents are still working,
+and the same list only once: it's said again after you write, or for an ask it hadn't named (and
+then not within 15 minutes). When the agent stops to ask you something,
 Mimetic doesn't answer for you; only "want me to carry on?" with your to-dos open gets the nudge.
 
 > Mimetic is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or

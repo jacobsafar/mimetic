@@ -147,6 +147,8 @@ impl Ledger {
             let _ = db.execute(&format!("ALTER TABLE threads ADD COLUMN {col}"), []);
         }
         let _ = db.execute("ALTER TABLE todos ADD COLUMN plain TEXT", []);
+        // when you sent a message, so a nudge already said isn't repeated until you speak again
+        let _ = db.execute("ALTER TABLE prompts ADD COLUMN at TEXT", []);
         // threads read before sub-agent briefs were recognized: mark them and drop their to-dos
         db.execute_batch(
             "UPDATE threads SET origin='agent' WHERE origin='you' AND (title LIKE 'Act as the %sub-agent%' OR title LIKE 'Context handoff (%' OR title LIKE 'The note below was written by the coordinator%' OR title LIKE '<coordinator-relay%');",
@@ -629,6 +631,43 @@ impl Ledger {
         )?;
         let rows = st.query_map([id], |r| r.get(0))?;
         Ok(rows.collect::<Result<_, _>>()?)
+    }
+
+    /// When you sent this message (its transcript time).
+    pub fn set_prompt_at(&self, id: i64, at: &str) -> Result<()> {
+        self.db
+            .execute("UPDATE prompts SET at=?2 WHERE id=?1", params![id, at])?;
+        Ok(())
+    }
+
+    /// Whether you sent a message in this thread after `since` (an RFC 3339 time).
+    pub fn you_spoke_since(&self, thread: &str, since: &str) -> Result<bool> {
+        let Ok(since) = chrono::DateTime::parse_from_rfc3339(since) else {
+            return Ok(false);
+        };
+        // the order rows were read in isn't the order you wrote them
+        let mut st = self
+            .db
+            .prepare_cached("SELECT at FROM prompts WHERE thread_id=?1 AND at IS NOT NULL")?;
+        let ats: Vec<String> = st
+            .query_map([thread], |r| r.get(0))?
+            .collect::<Result<_, _>>()?;
+        Ok(ats
+            .iter()
+            .filter_map(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
+            .any(|a| a > since))
+    }
+
+    /// When a thread last wrote to its transcript, and its harness.
+    pub fn last_event_of(&self, id: &str) -> Result<Option<(Option<String>, String)>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT last_event_at, harness FROM threads WHERE id=?1",
+                [id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?)
     }
 
     /// One thread's transcript and harness, without loading the rest.
