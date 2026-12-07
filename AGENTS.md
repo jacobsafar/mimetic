@@ -15,8 +15,9 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
    "Speak for me in this chat" on, Mimetic sends your next message (the nudge about open to-dos):
    into a T3 Code chat running Claude through `t3 thread send`, otherwise as the Stop hook's reply. Never right
    after Mimetic spoke (`stop_hook_active`, or the stop after a T3 send), never while the chat's
-   sub-agents are still working, and the same asks only once until the person writes again (a new
-   ask waits 15 minutes). When the agent stops to ask
+   sub-agents are still working, and each ask only once (a new one waits 15 minutes after the
+   last nudge unless the person wrote since). In a T3 Code chat the person is in (wrote in the
+   last 15 minutes) it's held, and goes once they've been away that long. When the agent stops to ask
    you something, Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to
    carry on?" with your to-dos open gets the nudge, never a yes). Nothing else is sent.
 2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge

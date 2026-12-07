@@ -2013,7 +2013,7 @@ async fn while_its_helpers_are_still_working_a_stop_isnt_nudged() {
 }
 
 #[test]
-fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
+fn each_ask_is_said_once_even_after_you_speak() {
     let at = |line| mimetic::model::Pointer {
         path: "x.jsonl".into(),
         line,
@@ -2039,7 +2039,8 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .add_todo("t", Some(p), "fix the scroll jump")
         .unwrap();
     assert!(e.on_stop("t").unwrap().is_some());
-    // one closing isn't news
+    // the agent answered; asking again only makes it repeat itself
+    assert!(e.on_stop("t").unwrap().is_none());
     e.ledger.mark(dark, "done", None).unwrap();
     assert!(e.on_stop("t").unwrap().is_none());
     // an ask it didn't name, minutes later, waits
@@ -2047,7 +2048,7 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .add_todo("t", Some(p), "rename the settings tab")
         .unwrap();
     assert!(e.on_stop("t").unwrap().is_none());
-    // you spoke since: it's said again
+    // you spoke since (about something else): the new ask is said, the old one isn't
     let q = e
         .ledger
         .add_prompt("t", "also keep the old icon", &at(2))
@@ -2055,7 +2056,83 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .unwrap();
     let later = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
     e.ledger.set_prompt_at(q, &later).unwrap();
-    assert!(e.on_stop("t").unwrap().is_some());
+    let n = e.on_stop("t").unwrap().expect("the new ask");
+    assert_eq!(n.remaining, vec!["rename the settings tab"]);
+    assert!(!n.draft.contains("scroll jump"), "{}", n.draft);
+    assert!(e.on_stop("t").unwrap().is_none());
+    // the judge giving an asked to-do plainer words later doesn't make it new
+    let scroll = e
+        .ledger
+        .todos("t")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.text == "fix the scroll jump")
+        .unwrap();
+    e.ledger
+        .set_plain(scroll.id, "fix the scroll jump in the sidebar")
+        .unwrap();
+    let r = e.ledger.add_prompt("t", "thanks", &at(3)).unwrap().unwrap();
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    e.ledger.set_prompt_at(r, &later).unwrap();
+    assert!(e.on_stop("t").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn while_you_are_in_the_chat_the_nudge_is_held_and_goes_once_you_step_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let p = dir.path().join("here.jsonl");
+    let now = chrono::Utc::now();
+    let user = serde_json::json!({"type":"user","sessionId":"here","cwd":"/Users/you/acme","timestamp":(now - chrono::Duration::minutes(2)).to_rfc3339(),"message":{"role":"user","content":"Add a cache for the menu"}});
+    let agent = serde_json::json!({"type":"assistant","sessionId":"here","timestamp":now.to_rfc3339(),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"I looked at the menu code."}]}});
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine_at(&db);
+    e.ledger.set_watched(&["here".to_string()]).unwrap();
+    e.ledger.set_sending("here", true).unwrap();
+    e.t3.insert(
+        "here".into(),
+        mimetic::t3::T3Thread {
+            thread_id: "t3-here".into(),
+            title: "Menu cache".into(),
+            project: None,
+            subagent: false,
+            parent: None,
+            archived: false,
+            settled: false,
+            last_visited: None,
+            created: None,
+            created_by: Some("user".into()),
+        },
+    );
+    let stop = serde_json::json!({"session_id":"here","hook_event_name":"Stop","transcript_path":path,"cwd":"/Users/you/acme","stop_hook_active":false});
+    let n = e.on_hook(Harness::Claude, &stop).await.unwrap().unwrap();
+    assert!(!n.send, "spoke for you while you were in the chat");
+    let kinds: Vec<String> = e
+        .ledger
+        .verdicts("here")
+        .unwrap()
+        .into_iter()
+        .map(|v| v.kind)
+        .collect();
+    assert!(kinds.contains(&"held".to_string()), "{kinds:?}");
+    // still here: nothing goes
+    assert!(e.due_held().unwrap().is_empty());
+    // you stepped away 20 minutes ago and the agent is still where it stopped: it goes, once
+    let away = (now - chrono::Duration::minutes(20)).to_rfc3339();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE prompts SET at=?1", [&away])
+        .unwrap();
+    let due = e.due_held().unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(due[0].send);
+    assert!(due[0].draft.contains("cache"));
+    assert!(e.due_held().unwrap().is_empty());
+    // T3 refused it: it isn't counted as said, so the next stop asks
+    e.sent_held(&due[0], "t3-here", Some("t3 exited 1".into()))
+        .unwrap();
+    assert!(e.on_stop_sending("here", true).unwrap().is_some());
 }
 
 #[tokio::test]
@@ -2454,4 +2531,48 @@ async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
     );
     assert_eq!(e.ledger.prompts("mine").unwrap().len(), 3);
     assert_eq!(left("sub"), vec!["Draw the map tiles"]);
+}
+
+#[tokio::test]
+async fn outside_t3_code_a_stop_still_speaks_while_you_are_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("cli.jsonl");
+    let now = chrono::Utc::now();
+    let user = serde_json::json!({"type":"user","sessionId":"cli","timestamp":(now - chrono::Duration::minutes(2)).to_rfc3339(),"message":{"role":"user","content":"Add a cache for the menu"}});
+    let agent = serde_json::json!({"type":"assistant","sessionId":"cli","timestamp":now.to_rfc3339(),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"I looked at the menu code."}]}});
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    let mut e = engine();
+    e.ledger.set_watched(&["cli".to_string()]).unwrap();
+    e.ledger.set_sending("cli", true).unwrap();
+    let stop = serde_json::json!({"session_id":"cli","hook_event_name":"Stop","transcript_path":p.to_string_lossy(),"stop_hook_active":false});
+    let n = e.on_hook(Harness::Claude, &stop).await.unwrap().unwrap();
+    assert!(n.send, "only a stop can say it here, so it isn't held");
+}
+
+#[test]
+fn a_held_nudge_t3_took_counts_as_said() {
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt("t", "fix the scroll jump", &at)
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "fix the scroll jump")
+        .unwrap();
+    let n = e.on_stop_sending("t", true).unwrap().unwrap();
+    e.sent_held(&n, "t3-t", None).unwrap();
+    let kinds: Vec<String> = e
+        .ledger
+        .verdicts("t")
+        .unwrap()
+        .into_iter()
+        .map(|v| v.kind)
+        .collect();
+    assert!(kinds.ends_with(&["nudged".to_string(), "sent_in_t3".to_string()]));
+    assert!(e.on_stop_sending("t", true).unwrap().is_none());
 }

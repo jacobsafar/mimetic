@@ -544,7 +544,34 @@ async fn t3_titles(shared: Shared) {
         {
             eprintln!("mimetic: read {n} sub-agents again for their briefs");
         }
+        // nudges held while you were in the chat, now that you've stepped away
+        let due: Vec<(String, mimetic::engine::Nudge)> = e
+            .due_held()
+            .unwrap_or_else(|err| {
+                eprintln!("mimetic: couldn't check held nudges: {err:#}");
+                Vec::new()
+            })
+            .into_iter()
+            .filter_map(|n| Some((e.t3.get(&n.thread)?.thread_id.clone(), n)))
+            .collect();
         drop(e);
+        for (tid, n) in due {
+            eprintln!(
+                "mimetic: nudged {} (held while you were here): {}",
+                n.thread, n.draft
+            );
+            let err = match mimetic::t3::send(&tid, &n.message()).await {
+                Ok(_) => None,
+                Err(err) => {
+                    eprintln!("mimetic: couldn't send through T3 Code: {err:#}");
+                    Some(format!("{err:#}"))
+                }
+            };
+            let mut e = shared.lock().await;
+            if let Err(err) = e.sent_held(&n, &tid, err) {
+                eprintln!("mimetic: couldn't record the held nudge: {err:#}");
+            }
+        }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
     }
 }
