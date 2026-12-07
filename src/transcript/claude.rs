@@ -94,8 +94,12 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
             if queued {
                 let text = block_text(a.and_then(|a| a.get("prompt")));
                 if !meta && let Some(k) = user_kind(&text) {
+                    let harness = a.and_then(|a| a.get("rowSource")).and_then(Value::as_str)
+                        == Some("harness");
                     if sub {
-                        out.push(mk(as_brief(k), s));
+                        if !harness {
+                            out.push(mk(as_brief(k), s));
+                        }
                     } else if !not_you || matches!(k, EventKind::Relayed { .. }) {
                         out.push(mk(k, s));
                     }
