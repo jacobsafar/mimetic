@@ -267,14 +267,19 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 7 {
+        if v >= 8 {
             return Ok((0, 0));
         }
-        // 4 to 6: since then rules to keep, deferring to the agent and helpers' reports (6) stopped
-        // being asks, and harness notes in your seat (5) stopped being yours
-        if (4..=6).contains(&v) {
-            let d = self.drop_rules(reextract)? + self.drop_not_yours()?;
-            self.db.execute_batch("PRAGMA user_version=7")?;
+        // 4 to 7: since then other agents speaking in a chat you started (7) stopped being asks,
+        // rules to keep, deferring to the agent and helpers' reports (6) too, and harness notes in
+        // your seat (5) stopped being yours
+        if (4..=7).contains(&v) {
+            let mut d = 0;
+            if v < 7 {
+                d += self.drop_rules(reextract)? + self.drop_not_yours()?;
+            }
+            d += self.drop_relayed_in_yours()?;
+            self.db.execute_batch("PRAGMA user_version=8")?;
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -348,8 +353,87 @@ impl Ledger {
         tx.commit()?;
         dropped += self.drop_rules(reextract)?;
         dropped += self.drop_not_yours()?;
-        self.db.execute_batch("PRAGMA user_version=7")?;
+        dropped += self.drop_relayed_in_yours()?;
+        self.db.execute_batch("PRAGMA user_version=8")?;
         Ok((dropped, reopened))
+    }
+
+    /// Version 8: in a chat you started, what another agent said in your seat (a delegated task
+    /// reporting back, another session's status) was saved as asks. Those messages are read again
+    /// from their transcripts, and the ones that aren't yours are forgotten with their to-dos,
+    /// unless you marked one yourself. Your own messages have a time, so only those without one
+    /// are read.
+    fn drop_relayed_in_yours(&self) -> Result<usize> {
+        let rows: Vec<(i64, String, i64)> = {
+            let mut st = self.db.prepare_cached(
+                "SELECT p.id, p.path, p.line FROM prompts p JOIN threads t ON t.id=p.thread_id
+                 WHERE t.origin='you' AND p.at IS NULL ORDER BY p.path, p.line",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut by_path: std::collections::BTreeMap<String, Vec<(i64, u64)>> = Default::default();
+        for (id, path, line) in rows {
+            by_path.entry(path).or_default().push((id, line as u64));
+        }
+        let mut gone = Vec::new();
+        for (path, wanted) in by_path {
+            let Some(harness) = crate::transcript::detect(&path) else {
+                continue;
+            };
+            let Ok(f) = std::fs::File::open(&path) else {
+                continue;
+            };
+            let last = wanted.iter().map(|(_, l)| *l).max().unwrap_or(0);
+            let mut lines: std::collections::HashMap<u64, String> = Default::default();
+            use std::io::BufRead;
+            for (i, l) in std::io::BufReader::new(f).lines().enumerate() {
+                let n = i as u64 + 1;
+                if n > last {
+                    break;
+                }
+                let Ok(l) = l else { break };
+                if wanted.iter().any(|(_, w)| *w == n) {
+                    lines.insert(n, l);
+                }
+            }
+            for (id, n) in wanted {
+                let Some(raw) = lines.get(&n) else { continue };
+                let yours = crate::transcript::parse(harness, &path, raw, n)
+                    .iter()
+                    .any(|e| matches!(e.kind, crate::model::EventKind::UserPrompt { .. }));
+                if !yours {
+                    gone.push(id);
+                }
+            }
+        }
+        let mut n = 0;
+        let tx = self.db.unchecked_transaction()?;
+        for pid in gone {
+            let todos: Vec<(i64, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, evidence FROM todos WHERE prompt_id=?1")?;
+                st.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            let mut kept = false;
+            for (id, ev) in todos {
+                let by_you = serde_json::from_str::<Vec<Evidence>>(&ev)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|e| e.note.starts_with(YOU));
+                if by_you {
+                    kept = true;
+                } else {
+                    n += tx.execute("DELETE FROM todos WHERE id=?1", [id])?;
+                }
+            }
+            if !kept {
+                tx.execute("DELETE FROM prompts WHERE id=?1", [pid])?;
+            }
+        }
+        tx.commit()?;
+        Ok(n)
     }
 
     /// Version 5: working rules in an agent's brief ("use your own build folder") are not to-dos.
@@ -653,6 +737,14 @@ impl Ledger {
             .iter()
             .filter_map(|a| chrono::DateTime::parse_from_rfc3339(a).ok())
             .any(|a| a > since))
+    }
+
+    /// Who started a thread: "you", or "agent" for one another agent began.
+    pub fn origin_of(&self, id: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT origin FROM threads WHERE id=?1", [id], |r| r.get(0))
+            .optional()?)
     }
 
     /// When a thread last wrote to its transcript, and its harness.

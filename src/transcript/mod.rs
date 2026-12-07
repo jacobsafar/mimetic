@@ -79,6 +79,8 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("<scheduled-task")
         // a helper reporting back: what it found or suggests is its report, not your ask
         || t.starts_with("<task-notification")
+        // a task T3 Code delegated, reporting back to the chat that started it
+        || t.starts_with("Delegated task node:")
         || t.starts_with("<ci-monitor-event")
         || t.starts_with("<artifact-content-authored-by-others")
 }
@@ -102,7 +104,6 @@ pub fn is_relayed(text: &str) -> bool {
         || t.starts_with("Another Claude session sent a message")
         || t.starts_with("<cross-session-message")
         || t.starts_with("<agent-message")
-        || t.starts_with("Delegated task node:")
 }
 
 /// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.
@@ -140,6 +141,8 @@ pub fn strip_blocks(text: &str) -> String {
         "ide_selection",
         "ide_opened_file",
         "user-prompt-submit-hook",
+        // T3 Code's quotes of earlier replies, when you answer part of one
+        "assistant_citations",
     ] {
         let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
         while let Some(i) = out.find(&open) {
@@ -153,8 +156,8 @@ pub fn strip_blocks(text: &str) -> String {
         }
     }
     // "[Image: original 1320x2868, ...]" and "[Image #1]": a pasted image, not words; what you
-    // wrote beside it stays
-    for open in ["[Image #", "[Image:"] {
+    // wrote beside it stays. "[assistant-quote-1]" marks where a quoted reply sat
+    for open in ["[Image #", "[Image:", "[assistant-quote-"] {
         while let Some(i) = out.find(open) {
             match out[i..].find(']') {
                 Some(j) => out.replace_range(i..i + j + 1, ""),

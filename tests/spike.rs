@@ -405,6 +405,8 @@ fn harness_notes_in_your_seat_are_never_your_asks() {
         "<scheduled-task name=\"daily\" file=\"/Users/you/.claude/scheduled-tasks/daily/SKILL.md\">\nAdd a summary of yesterday.\n</scheduled-task>",
         "<ci-monitor-event>A check failed on PR #3. Fix the lint error.</ci-monitor-event>",
         "<artifact-content-authored-by-others/>\nUpdate the page.",
+        // a task T3 Code delegated, reporting back
+        "Delegated task node:delegated-task:command%3Amcp%3Aabc\n\nAdd a dark mode toggle.",
         "[Image: original 1320x2868, displayed at 921x2000. Multiply coordinates by 1.43 to map to original image.]",
         "[Image #1]\n[Image #2]",
         // a skill run with nothing typed after the command
@@ -415,7 +417,6 @@ fn harness_notes_in_your_seat_are_never_your_asks() {
     // another agent's words: kept as relayed, never your to-dos
     for t in [
         "Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\">Add tests for the parser</cross-session-message>",
-        "Delegated task node:delegated-task:command%3Amcp%3Aabc\n\nAdd a dark mode toggle.",
         "<relay from=\"coordinator\" session=\"s1\">Add the export button.</relay>",
     ] {
         assert!(
@@ -483,10 +484,6 @@ fn harness_notes_in_your_seat_are_never_your_asks() {
         (
             "Another Claude session sent a message: add tests\nand docs",
             "add tests\nand docs",
-        ),
-        (
-            "Delegated task node: n-42\nWrite the parser",
-            "Write the parser",
         ),
     ] {
         assert_eq!(mimetic::engine::strip_relay_tag(t), under);
@@ -2313,4 +2310,104 @@ fn a_helper_reporting_back_is_not_your_ask_or_a_brief() {
     use mimetic::transcript::user_kind;
     let report = "<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<summary>Agent \"Customer test\" finished</summary>\n<result>Works. Fix: drop the old names from the descriptions.</result>\n</task-notification>";
     assert_eq!(user_kind(report), None);
+}
+
+#[test]
+fn a_delegated_task_reporting_back_is_not_your_ask_or_a_brief() {
+    use mimetic::transcript::user_kind;
+    let report = "Delegated task node:delegated-task:command%3Amcp%3Aa1%3Adelegate-task%3Ab2 (Review the cache PR) in child thread thread:delegated-task:command%3Amcp%3Aa1 [completed]:\n## Review: request changes\n\nFix: drop the old names from the descriptions.\n- Add contract tests that use the doc's examples verbatim";
+    assert_eq!(user_kind(report), None);
+}
+
+#[test]
+fn a_quoted_earlier_reply_is_cut_from_your_message() {
+    use mimetic::model::EventKind;
+    use mimetic::transcript::user_kind;
+    let msg = "[assistant-quote-1] ran it\n\n<assistant_citations>\nThe following excerpts were selected from earlier assistant responses.\n[{\"id\": \"assistant-quote-1\", \"citation\": {\"start\": 1120, \"text\": \"cargo login\"}}]\n</assistant_citations>";
+    assert_eq!(
+        user_kind(msg),
+        Some(EventKind::UserPrompt {
+            text: "ran it".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn another_agent_speaking_in_a_chat_you_started_asks_nothing_of_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("mine.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let you = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+    );
+    let other = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:05:00Z","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\" from-name=\"Fix the map\">\nStatus: merged. Next, rebuild the tiles and refresh the course file.\n</cross-session-message>"}}),
+    );
+    std::fs::write(&p, format!("{you}{other}")).unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let texts: Vec<String> = e
+        .ledger
+        .todos("mine")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(texts, vec!["Add a cache for the menu"]);
+}
+
+#[tokio::test]
+async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let p = dir.path().join("mine.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let you = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+    );
+    let report = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","timestamp":"2026-12-02T10:05:00Z","message":{"role":"user","content":"Delegated task node:delegated-task:x (Review) in child thread thread:delegated-task:x [completed]:\nAdd contract tests in `menu.test.ts`"}}),
+    );
+    std::fs::write(&p, format!("{you}{report}")).unwrap();
+    let path = p.to_string_lossy().to_string();
+    let at = |line| mimetic::model::Pointer {
+        path: path.clone(),
+        line,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        l.upsert_thread("mine", "claude", None, Some(&path), None)
+            .unwrap();
+        l.set_title("mine", "Add a cache for the menu", "you")
+            .unwrap();
+        let mine = l
+            .add_prompt("mine", "Add a cache for the menu", &at(1))
+            .unwrap()
+            .unwrap();
+        l.set_prompt_at(mine, "2026-12-02T10:00:00Z").unwrap();
+        l.add_todo("mine", Some(mine), "Add a cache for the menu")
+            .unwrap();
+        // saved the old way: header cut, no time
+        let r = l
+            .add_prompt("mine", "Add contract tests in `menu.test.ts`", &at(2))
+            .unwrap();
+        l.add_todo("mine", r, "Add contract tests in `menu.test.ts`")
+            .unwrap();
+    }
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=7")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("mine")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(left, vec!["Add a cache for the menu"]);
+    assert_eq!(e.ledger.prompts("mine").unwrap().len(), 1);
 }

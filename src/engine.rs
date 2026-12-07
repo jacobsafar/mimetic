@@ -361,12 +361,16 @@ impl Engine {
             }
             EventKind::Relayed { text } => {
                 // another agent's brief: it names the thread, and what it asks for becomes this
-                // thread's to-dos (a sub-agent's job), never yours
+                // thread's to-dos (a sub-agent's job), never yours. In a chat you started, another
+                // agent speaking (a session's status, a coordinator's note) asks nothing of it
                 self.ledger
                     .set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
-                let added = self
-                    .add_todos(&tid, strip_relay_tag(text), &ev.at, None)
-                    .await?;
+                let added = if self.ledger.origin_of(&tid)?.as_deref() == Some("you") {
+                    0
+                } else {
+                    self.add_todos(&tid, strip_relay_tag(text), &ev.at, None)
+                        .await?
+                };
                 self.stats.dropped += 1;
                 (if added > 0 { "to-dos" } else { "brief" }, None)
             }
@@ -1464,18 +1468,14 @@ pub fn title_of(text: &str) -> String {
 }
 
 /// The message under a relay's wrapping: "[T3 Code: the agent in T3 thread X sent this message,
-/// not the user.] Do the art" → "Do the art"; the same for "Another Claude session sent a
-/// message:", "Delegated task node:…" header lines and a <relay>/<cross-session-message> tag.
+/// not the user.] Do the art" → "Do the art"; the same for an "Another Claude session sent a
+/// message:" header line and a <relay>/<cross-session-message> tag.
 pub fn strip_relay_tag(text: &str) -> &str {
     let mut t = text.trim_start();
     if t.starts_with('[')
         && let Some(i) = t.find(']')
     {
         return t[i + 1..].trim_start();
-    }
-    // "Delegated task node: <id>" is a line of its own
-    if t.starts_with("Delegated task node:") {
-        t = t.split_once('\n').map_or("", |(_, rest)| rest).trim_start();
     }
     // the header is its own line, or ends at its colon when the message shares its line
     if t.starts_with("Another Claude session sent a message") {
