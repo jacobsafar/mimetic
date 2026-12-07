@@ -148,6 +148,13 @@ fn view(
             .rev()
             .take_while(|v| v.kind != "nudged")
             .any(|v| v.kind == "sent_in_t3");
+    // held at the last stop because you were in the chat
+    let held = t
+        .verdicts
+        .iter()
+        .rev()
+        .find(|v| v.kind == "nudged" || v.kind == "held")
+        .is_some_and(|v| v.kind == "held");
     let (state, why) = if t.state == "needs_you" {
         (
             "needs_you",
@@ -184,6 +191,8 @@ fn view(
                     "Mimetic spoke up as you, as a message in the chat (T3 Code marks it as sent through its tools, not typed by you)."
                 } else if spoke.is_some() {
                     "Mimetic spoke up as you, and the agent got it as Stop hook feedback (your chat shows it as a hook note, not as your message)."
+                } else if held {
+                    "You're in the chat, so Mimetic is holding its nudge; in T3 Code it goes if you step away for a while."
                 } else {
                     "Mimetic would speak up."
                 }

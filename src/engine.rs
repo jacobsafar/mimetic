@@ -33,6 +33,8 @@ pub struct Engine {
     /// chats Mimetic just spoke in through T3 Code: their next stop is the agent's answer, the
     /// same as a stop right after the Stop hook spoke
     pub spoke_in_t3: HashSet<String>,
+    /// held nudges (by when they were held) already sent or let go
+    held_done: HashSet<String>,
     /// the last answer to /api/state per (days, all), with what it was built from (see `state_key`)
     pub state_cache: HashMap<(i64, bool), (StateKey, Instant, Value)>,
     /// bumped whenever T3 Code's titles are reloaded
@@ -214,6 +216,7 @@ impl Engine {
             t3: HashMap::new(),
             reread: HashSet::new(),
             spoke_in_t3: HashSet::new(),
+            held_done: HashSet::new(),
             replies: HashMap::new(),
             state_cache: HashMap::new(),
             t3_gen: 0,
@@ -528,33 +531,40 @@ impl Engine {
             .filter(|t| t.status != "done" && t.status != "dropped")
             .cloned()
             .collect();
-        let remaining: Vec<String> = open.iter().map(|t| t.text.clone()).collect();
-        if remaining.is_empty() {
+        if open.is_empty() {
             self.ledger.set_state(thread, "done")?;
             self.ledger
                 .verdict(thread, "all_done", "Every to-do has proof.")?;
             return Ok(None);
         }
-        let draft = draft_for(&open);
         self.ledger.set_state(thread, "would_nudge")?;
-        // say it once. Asks closing or the judge rewording what it sees aren't news: it's said
-        // again after you speak, or for an ask it didn't name, and then not within minutes
+        // each ask is said once: the agent's answer is in the chat for you to read, and asking
+        // again (because its proof sits in a file or another thread Mimetic can't see) only
+        // makes it repeat itself. A new to-do is said
         let said = if sending { "nudged" } else { "would_nudge" };
-        let last = self
-            .ledger
-            .verdicts(thread)?
+        let verdicts = self.ledger.verdicts(thread)?;
+        let asked: std::collections::HashSet<&str> = verdicts
+            .iter()
+            .filter(|v| v.kind == said)
+            .flat_map(|v| ask_lines(&v.detail))
+            .collect();
+        let open: Vec<crate::ledger::Todo> = open
             .into_iter()
-            .rev()
-            .find(|v| v.kind == said);
-        if let Some(v) = last {
-            let before = ask_lines(&v.detail);
-            let new_ask = ask_lines(&draft).iter().any(|a| !before.contains(a));
+            .filter(|t| !asked.contains(ask_line(t).as_str()))
+            .collect();
+        if open.is_empty() {
+            return Ok(None);
+        }
+        // a new ask waits until the last nudge is minutes old, unless you spoke since
+        if let Some(v) = verdicts.iter().rev().find(|v| v.kind == said) {
             let spoke = self.ledger.you_spoke_since(thread, &v.at)?;
             let recent = minutes_since(&v.at).is_none_or(|m| m < REPEAT_AFTER_MIN);
-            if !spoke && (!new_ask || recent) {
+            if !spoke && recent {
                 return Ok(None);
             }
         }
+        let remaining: Vec<String> = open.iter().map(|t| t.text.clone()).collect();
+        let draft = draft_for(&open);
         self.ledger.verdict(thread, "would_nudge", &draft)?;
         Ok(Some(Nudge {
             thread: thread.to_string(),
@@ -1223,6 +1233,12 @@ impl Engine {
                     };
                 }
             };
+            // you wrote minutes ago: you're in the chat and can read its answer yourself. The
+            // nudge is held; in a T3 Code chat it goes later if you've stepped away (`due_held`)
+            if sending && self.you_are_here(&sid)? {
+                self.ledger.verdict(&sid, "held", &n.draft)?;
+                return Ok(Some(n));
+            }
             n.send = sending;
             if n.send {
                 self.ledger.verdict(&sid, "nudged", &n.draft)?;
@@ -1230,6 +1246,72 @@ impl Engine {
             return Ok(Some(n));
         }
         Ok(None)
+    }
+
+    /// Whether you wrote in this chat in the last few minutes.
+    fn you_are_here(&self, sid: &str) -> Result<bool> {
+        let since = chrono::Utc::now() - chrono::Duration::minutes(PRESENT_MIN);
+        self.ledger.you_spoke_since(sid, &since.to_rfc3339())
+    }
+
+    /// Nudges held because you were in the chat, now due: in a T3 Code chat with sending on,
+    /// you haven't written for a while, the agent is still at rest where it stopped and its
+    /// helpers aren't working. Each is recorded as said; the caller sends it through T3 Code.
+    /// A held nudge you answered yourself, or one an hour old, is let go.
+    pub fn due_held(&mut self) -> Result<Vec<Nudge>> {
+        let watched = self.ledger.watched()?;
+        let mut out = Vec::new();
+        for sid in self.ledger.sending()? {
+            if !watched.contains(&sid)
+                || !self
+                    .t3
+                    .get(&sid)
+                    .is_some_and(|t| !t.subagent && !t.archived)
+            {
+                continue;
+            }
+            let verdicts = self.ledger.verdicts(&sid)?;
+            // the stop's own decision, the newest one
+            let Some(h) = verdicts.iter().rev().find(|v| {
+                matches!(
+                    v.kind.as_str(),
+                    "held" | "nudged" | "needs_you" | "all_done"
+                )
+            }) else {
+                continue;
+            };
+            if h.kind != "held" || self.held_done.contains(&h.at) {
+                continue;
+            }
+            if self.ledger.you_spoke_since(&sid, &h.at)?
+                || minutes_since(&h.at).is_none_or(|m| m >= HELD_FOR_MIN)
+            {
+                self.held_done.insert(h.at.clone());
+                continue;
+            }
+            if self.you_are_here(&sid)? || self.helpers_busy(&sid) {
+                continue;
+            }
+            let at_rest =
+                self.ledger
+                    .transcript_of(&sid)?
+                    .and_then(|(path, harness)| match harness.as_str() {
+                        "claude" => crate::transcript::claude::mid_turn(&path),
+                        "codex" => crate::transcript::codex::mid_turn(&path),
+                        _ => None,
+                    })
+                    == Some(false);
+            if !at_rest {
+                continue;
+            }
+            self.held_done.insert(h.at.clone());
+            if let Some(mut n) = self.on_stop_sending(&sid, true)? {
+                n.send = true;
+                self.ledger.verdict(&sid, "nudged", &n.draft)?;
+                out.push(n);
+            }
+        }
+        Ok(out)
     }
 
     /// The agent stopped to ask you something. Mimetic doesn't answer for you: the question
@@ -1368,8 +1450,14 @@ pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
 
 const SEE: &str = "what I see: ";
 
-/// A nudge already said is said again, without you speaking, only this long after.
+/// A new ask waits this long after the last nudge, unless you spoke since.
 const REPEAT_AFTER_MIN: i64 = 15;
+
+/// You wrote this recently: you're in the chat, so Mimetic holds its nudge.
+pub const PRESENT_MIN: i64 = 15;
+
+/// A held nudge older than this is let go: the chat has moved on.
+const HELD_FOR_MIN: i64 = 60;
 
 /// Whether RFC 3339 time `a` is at or after `b`.
 fn after(a: &str, b: &str) -> bool {
@@ -1380,6 +1468,12 @@ fn after(a: &str, b: &str) -> bool {
         (Ok(a), Ok(b)) => a >= b,
         _ => false,
     }
+}
+
+/// How a to-do is named on its line in a nudge (what `ask_lines` reads back).
+fn ask_line(t: &crate::ledger::Todo) -> String {
+    let name = lower_first(t.plain.as_deref().unwrap_or(&t.text));
+    name.lines().next().unwrap_or("").trim().to_string()
 }
 
 /// The asks a nudge names, one per to-do, without your words or what Mimetic saw.

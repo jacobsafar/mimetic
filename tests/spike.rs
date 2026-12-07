@@ -2013,7 +2013,7 @@ async fn while_its_helpers_are_still_working_a_stop_isnt_nudged() {
 }
 
 #[test]
-fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
+fn each_ask_is_said_once_even_after_you_speak() {
     let at = |line| mimetic::model::Pointer {
         path: "x.jsonl".into(),
         line,
@@ -2039,7 +2039,8 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .add_todo("t", Some(p), "fix the scroll jump")
         .unwrap();
     assert!(e.on_stop("t").unwrap().is_some());
-    // one closing isn't news
+    // the agent answered; asking again only makes it repeat itself
+    assert!(e.on_stop("t").unwrap().is_none());
     e.ledger.mark(dark, "done", None).unwrap();
     assert!(e.on_stop("t").unwrap().is_none());
     // an ask it didn't name, minutes later, waits
@@ -2047,7 +2048,7 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .add_todo("t", Some(p), "rename the settings tab")
         .unwrap();
     assert!(e.on_stop("t").unwrap().is_none());
-    // you spoke since: it's said again
+    // you spoke since (about something else): the new ask is said, the old one isn't
     let q = e
         .ledger
         .add_prompt("t", "also keep the old icon", &at(2))
@@ -2055,7 +2056,64 @@ fn a_nudge_is_said_again_only_after_you_speak_or_for_a_new_ask_later() {
         .unwrap();
     let later = (chrono::Utc::now() + chrono::Duration::seconds(1)).to_rfc3339();
     e.ledger.set_prompt_at(q, &later).unwrap();
-    assert!(e.on_stop("t").unwrap().is_some());
+    let n = e.on_stop("t").unwrap().expect("the new ask");
+    assert_eq!(n.remaining, vec!["rename the settings tab"]);
+    assert!(!n.draft.contains("scroll jump"), "{}", n.draft);
+    assert!(e.on_stop("t").unwrap().is_none());
+}
+
+#[tokio::test]
+async fn while_you_are_in_the_chat_the_nudge_is_held_and_goes_once_you_step_away() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let p = dir.path().join("here.jsonl");
+    let now = chrono::Utc::now();
+    let user = serde_json::json!({"type":"user","sessionId":"here","cwd":"/Users/you/acme","timestamp":(now - chrono::Duration::minutes(2)).to_rfc3339(),"message":{"role":"user","content":"Add a cache for the menu"}});
+    let agent = serde_json::json!({"type":"assistant","sessionId":"here","timestamp":now.to_rfc3339(),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"I looked at the menu code."}]}});
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine_at(&db);
+    e.ledger.set_watched(&["here".to_string()]).unwrap();
+    e.ledger.set_sending("here", true).unwrap();
+    e.t3.insert(
+        "here".into(),
+        mimetic::t3::T3Thread {
+            thread_id: "t3-here".into(),
+            title: "Menu cache".into(),
+            project: None,
+            subagent: false,
+            parent: None,
+            archived: false,
+            settled: false,
+            last_visited: None,
+            created: None,
+            created_by: Some("user".into()),
+        },
+    );
+    let stop = serde_json::json!({"session_id":"here","hook_event_name":"Stop","transcript_path":path,"cwd":"/Users/you/acme","stop_hook_active":false});
+    let n = e.on_hook(Harness::Claude, &stop).await.unwrap().unwrap();
+    assert!(!n.send, "spoke for you while you were in the chat");
+    let kinds: Vec<String> = e
+        .ledger
+        .verdicts("here")
+        .unwrap()
+        .into_iter()
+        .map(|v| v.kind)
+        .collect();
+    assert!(kinds.contains(&"held".to_string()), "{kinds:?}");
+    // still here: nothing goes
+    assert!(e.due_held().unwrap().is_empty());
+    // you stepped away 20 minutes ago and the agent is still where it stopped: it goes, once
+    let away = (now - chrono::Duration::minutes(20)).to_rfc3339();
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute("UPDATE prompts SET at=?1", [&away])
+        .unwrap();
+    let due = e.due_held().unwrap();
+    assert_eq!(due.len(), 1);
+    assert!(due[0].send);
+    assert!(due[0].draft.contains("cache"));
+    assert!(e.due_held().unwrap().is_empty());
 }
 
 #[tokio::test]
