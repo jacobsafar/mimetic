@@ -953,8 +953,10 @@ impl Engine {
                 continue;
             }
             let raw = String::from_utf8_lossy(&buf);
+            // a message you queued while it worked lands mid-stretch; only a turn of yours ends it
+            let queued = raw.contains("\"queued_command\"");
             for ev in transcript::parse(harness, path, &raw, n) {
-                if matches!(ev.kind, EventKind::UserPrompt { .. }) {
+                if matches!(ev.kind, EventKind::UserPrompt { .. }) && !queued {
                     closed = true;
                     break;
                 }
