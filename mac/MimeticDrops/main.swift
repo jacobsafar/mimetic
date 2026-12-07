@@ -131,10 +131,15 @@ enum Backend {
         return (r as? HTTPURLResponse)?.statusCode == 200 && String(decoding: d, as: UTF8.self) == "ok"
     }
 
-    /// Start the bundled daemon unless one is already up. Keys come from the Keychain.
+    /// Start the bundled daemon unless one is already up, and give it a few seconds to answer,
+    /// so the dashboard doesn't open on a watcher that isn't listening yet.
     static func ensure() async {
         if await healthy() { return }
         start()
+        for _ in 0..<40 {
+            try? await Task.sleep(nanoseconds: 250_000_000)
+            if await healthy() { return }
+        }
     }
 
     static func start() {
@@ -370,8 +375,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func reloadIfNeeded() {
-        guard daemonUp, !pageLoaded, let web = webView, let u = URL(string: base + "/") else { return }
-        web.load(URLRequest(url: web.url?.host == "127.0.0.1" ? web.url! : u))
+        guard daemonUp, !pageLoaded, let web = webView, !web.isLoading, let home = URL(string: base + "/") else { return }
+        // the page it was on, hash and all, if it got that far
+        if let cur = web.url, cur.host == "127.0.0.1" { web.load(URLRequest(url: cur)) } else { web.load(URLRequest(url: home)) }
     }
 
     func userContentController(_ c: WKUserContentController, didReceive m: WKScriptMessage) {
@@ -487,16 +493,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         Task { @MainActor in
             let s = await Daemon.state()
             daemonUp = s != nil
-            guard let s else { sentWatched = nil; return }
+            guard let s else { return }
             threads = s
             reloadIfNeeded()
             autoAttach()
-            // only a changed list is sent (a restarted watcher gets it again)
-            let ids = watchedIds()
-            if ids != sentWatched {
-                await Daemon.setWatched(ids)
-                sentWatched = ids
-            }
+            // sent every time (an unchanged list writes nothing), so a failed send or a new
+            // ledger catches up on the next poll
+            await Daemon.setWatched(watchedIds())
             // the Dock icon counts the watched chats waiting on you
             let waiting = watchedIds().filter { threads[$0]?.state == "needs_you" }.count
             NSApp.dockTile.badgeLabel = waiting > 0 ? "\(waiting)" : nil
@@ -526,8 +529,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func watchedIds() -> [String] { pinned }
-    /// the list the watcher last got; nil until it has one
-    var sentWatched: [String]?
 
     func watch(_ id: String) {
         var p = pinned
@@ -538,7 +539,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         if let c = threads[id]?.t3_thread, !autoTaken.contains(c) { autoTaken.append(c) }
         Task { @MainActor in
             await Daemon.setWatched(self.watchedIds())
-            self.sentWatched = self.watchedIds()
             self.poll()
         }
     }
@@ -552,7 +552,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         Task { @MainActor in
             await Daemon.setSend(id, false)
             await Daemon.setWatched(self.watchedIds())
-            self.sentWatched = self.watchedIds()
             self.poll()
         }
     }
