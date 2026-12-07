@@ -77,7 +77,22 @@ const YOUR_TURN: &[&str] = &[
 ];
 
 /// Words that turn a hand-over around ("nothing is waiting on you").
-const NOT: &[&str] = &["nothing", "no ", "not ", "n't ", "never ", "none"];
+const NOT: &[&str] = &["nothing", "no", "not", "never", "none"];
+
+/// Whether the clause right before a cue turns it around: a negation among its last three
+/// words, in the same clause ("there's nothing I need from you", not "I couldn't, so it needs
+/// your go").
+fn negated(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', ':', ',', '\u{2014}', '!', '?'])
+        .next()
+        .unwrap_or("");
+    clause
+        .split_whitespace()
+        .rev()
+        .take(3)
+        .any(|w| NOT.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
+}
 
 /// An offer to carry on with what's already asked: that gets the nudge, not a wait.
 const CARRY_ON: &[&str] = &[
@@ -114,25 +129,16 @@ pub fn waiting_on_you(reply: &str) -> Option<String> {
             return None;
         }
         let low = unquoted(&lines[i].to_lowercase().replace('\u{2019}', "'"));
-        let (at, cue) = YOUR_TURN
-            .iter()
-            .filter_map(|c| low.find(c).map(|i| (i, *c)))
-            .min()?;
-        let before = &low[..at];
-        let lead: String = before
-            .chars()
-            .rev()
-            .take(30)
-            .collect::<Vec<_>>()
-            .into_iter()
-            .rev()
-            .collect();
-        // "tell me when you want me to continue" is an offer to carry on; "run this, then tell
-        // me, and I'll do the rest" still needs you first
-        let soft = matches!(cue, "tell me when" | "when you're ready");
-        if NOT.iter().any(|n| lead.contains(n))
-            || (soft && CARRY_ON.iter().any(|c| low.contains(c)))
-        {
+        // every cue on the line counts: one that's turned around ("nothing is waiting on you")
+        // or a soft one beside an offer to carry on doesn't hide a hard one later
+        let offer = CARRY_ON.iter().any(|c| low.contains(c));
+        let handed = YOUR_TURN.iter().any(|cue| {
+            low.match_indices(cue).any(|(at, _)| {
+                let soft = matches!(*cue, "tell me when" | "when you're ready");
+                !(negated(&low[..at]) || (soft && offer))
+            })
+        });
+        if !handed {
             return None;
         }
         Some(crate::model::clip(&clean(lines[i]), 200))
@@ -417,6 +423,15 @@ mod tests {
             "```\nrun it in your terminal\n```\nDone.",
         ] {
             assert!(waiting_on_you(msg).is_none(), "{msg}");
+        }
+        for msg in [
+            "I couldn't sign in for you, so it needs your go.",
+            "I cannot grant it myself: waiting on you to accept the invite.",
+            "No rush. Once you've signed in, run it in your terminal and tell me.",
+            "I don't have access to the console; this needs your approval.",
+            "When you're ready, run the login in your terminal and I'll finish the rest.",
+        ] {
+            assert!(waiting_on_you(msg).is_some(), "{msg}");
         }
         assert!(
             waiting_on_you("I'm waiting on CI for the second shard; I'll merge once it's green.")

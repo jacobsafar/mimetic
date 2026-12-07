@@ -204,11 +204,12 @@ pub fn delegate_reported(parent: &str, thread_id: &str) -> Option<String> {
         .find_map(|l| {
             let v: Value = serde_json::from_str(l).ok()?;
             // a report that came while the parent was busy is queued as an attachment
-            if !matches!(
-                v.get("type").and_then(Value::as_str),
-                Some("user") | Some("attachment")
-            ) {
-                return None;
+            let queued =
+                v.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command");
+            match v.get("type").and_then(Value::as_str) {
+                Some("user") => {}
+                Some("attachment") if queued => {}
+                _ => return None,
             }
             v.get("timestamp")?.as_str().map(str::to_string)
         })
