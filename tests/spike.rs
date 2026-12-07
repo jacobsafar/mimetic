@@ -2576,3 +2576,66 @@ fn a_held_nudge_t3_took_counts_as_said() {
     assert!(kinds.ends_with(&["nudged".to_string(), "sent_in_t3".to_string()]));
     assert!(e.on_stop_sending("t", true).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn when_the_next_step_is_yours_the_drop_waits_for_you() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(
+        dir.path(),
+        "I couldn't grant the access: your saved login expired.\n\nRun `cloud auth login` in your terminal, then tell me, and I'll do the rest.",
+    );
+    let mut e = engine();
+    e.ledger.set_watched(&["ask".to_string()]).unwrap();
+    e.ledger.set_sending("ask", true).unwrap();
+    let n = e.on_hook(Harness::Claude, &stop_in(&path)).await.unwrap();
+    assert!(n.is_none(), "nudged while the agent waited on you");
+    let v = e.ledger.verdicts("ask").unwrap();
+    assert_eq!(v.last().unwrap().kind, "needs_you");
+}
+
+#[tokio::test]
+async fn a_delegated_task_whose_report_is_on_its_way_still_counts_as_working() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = asking_chat(dir.path(), "The review is running.");
+    let mut e = engine();
+    e.ledger
+        .upsert_thread("ask", "claude", None, Some(&path), None)
+        .unwrap();
+    let t3 = |id: &str, subagent: bool, parent: Option<&str>| mimetic::t3::T3Thread {
+        thread_id: id.into(),
+        title: id.into(),
+        project: None,
+        subagent,
+        parent: parent.map(str::to_string),
+        archived: false,
+        settled: false,
+        last_visited: None,
+        created: None,
+        created_by: None,
+    };
+    e.t3.insert("ask".into(), t3("t3-ask", false, None));
+    e.t3.insert(
+        "child".into(),
+        t3("thread:delegated-task:r1", true, Some("t3-ask")),
+    );
+    let now = chrono::Utc::now();
+    let child = dir.path().join("child.jsonl");
+    let done = serde_json::json!({"type":"assistant","timestamp":now.to_rfc3339(),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"Approve."}]}});
+    std::fs::write(&child, format!("{done}\n")).unwrap();
+    e.ledger
+        .upsert_thread(
+            "child",
+            "claude",
+            None,
+            Some(&child.to_string_lossy()),
+            Some(&now.to_rfc3339()),
+        )
+        .unwrap();
+    // finished, but T3 hasn't handed its report to the chat yet
+    assert!(e.helpers_busy("ask"));
+    let report = serde_json::json!({"type":"user","timestamp":(now + chrono::Duration::seconds(40)).to_rfc3339(),"message":{"role":"user","content":"Delegated task node:delegated-task:r1 (Review) in child thread thread:delegated-task:r1 [completed]:\nApprove."}});
+    let mut parent = std::fs::read_to_string(&path).unwrap();
+    parent.push_str(&format!("{report}\n"));
+    std::fs::write(&path, parent).unwrap();
+    assert!(!e.helpers_busy("ask"));
+}

@@ -18,8 +18,9 @@ a T3 Code chat running Claude it goes in as a message (`t3 thread send`; T3 mark
 elsewhere Mimetic's Stop hook hands it to Claude Code or Codex. Never twice in a row, never while its sub-agents are still working,
 and each ask only once: the agent's answer is in the chat for you to read (a new ask waits 15
 minutes after the last nudge, unless you wrote since). In a T3 Code chat you're in (you wrote in
-the last 15 minutes) it holds its nudge, and sends it once you've been away that long. When the agent stops to ask you something,
-Mimetic doesn't answer for you; only "want me to carry on?" with your to-dos open gets the nudge.
+the last 15 minutes) it holds its nudge, and sends it once you've been away that long. When the
+agent stops to ask you something, or hands you the next step ("run this in your terminal", "needs
+your go"), Mimetic doesn't answer for you; only "want me to carry on?" with your to-dos open gets the nudge.
 
 > Mimetic is an independent project. It is not affiliated with or endorsed by Anthropic, OpenAI or
 > T3 Tools. "Claude Code", "Codex" and "T3 Code" are named only to say which apps it reads.

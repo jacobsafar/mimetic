@@ -51,6 +51,51 @@ const ASKING: &[&str] = &[
     "or should",
 ];
 
+/// What an agent says when the next step is yours: something only you can do (sign in, buy,
+/// send a key), or your go.
+const YOUR_TURN: &[&str] = &[
+    "waiting on you",
+    "waiting for you",
+    "waiting on your",
+    "waiting for your",
+    "needs your go",
+    "need your go",
+    "needs your ok",
+    "need your ok",
+    "needs your approval",
+    "need your approval",
+    "needs you to",
+    "need you to",
+    "i need from you",
+    "in your terminal",
+    "then tell me",
+    "and tell me",
+    "let me know when",
+    "tell me when",
+    "once you've",
+    "once you have",
+    "when you're ready",
+];
+
+/// The line where the agent hands the next step to you, if its last message ends that way
+/// ("Two things are still waiting on you", "run this in your terminal, then tell me").
+pub fn waiting_on_you(reply: &str) -> Option<String> {
+    let lines: Vec<&str> = reply
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .collect();
+    let tail = lines.len().saturating_sub(12);
+    lines[tail..]
+        .iter()
+        .rev()
+        .find(|l| {
+            let low = l.to_lowercase().replace('\u{2019}', "'");
+            YOUR_TURN.iter().any(|c| low.contains(c))
+        })
+        .map(|l| crate::model::clip(&clean(l), 200))
+}
+
 /// The question the agent stopped on, if its last message ends by asking you one.
 pub fn question_in(reply: &str) -> Option<Question> {
     let lines: Vec<&str> = reply
@@ -289,6 +334,22 @@ mod tests {
                 "Why did it fail? The path was wrong. Fixed it and the tests pass now.\nAll green."
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn a_step_handed_to_you_is_your_turn() {
+        for msg in [
+            "I couldn't run them.\n\nRun `cargo login` in your terminal and tell me when it's done.",
+            "The site is live.\n\nTwo things are still waiting on you:\n- buy the test pack\n- refund it",
+            "Built and passing. It's on a branch, waiting for your look before I open a PR.",
+        ] {
+            assert!(waiting_on_you(msg).is_some(), "{msg}");
+        }
+        assert!(waiting_on_you("Done. The build passes and the toast stays open.").is_none());
+        assert!(
+            waiting_on_you("I'm waiting on CI for the second shard; I'll merge once it's green.")
+                .is_none()
         );
     }
 

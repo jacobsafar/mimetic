@@ -651,7 +651,16 @@ impl Engine {
                 _ => None,
             };
             if mid != Some(true) {
-                return false;
+                // a task T3 Code delegated finished minutes ago, but its report hasn't reached
+                // this chat yet: T3 hands it over a little after, and the agent picks it up then
+                return self.t3.get(c).filter(|t| t.subagent).is_some_and(|t| {
+                    mid == Some(false)
+                        && minutes_since(&last).is_some_and(|m| m < REPORT_WAIT_MIN)
+                        && parent.as_deref().is_some_and(|p| {
+                            !crate::transcript::claude::delegate_reported(p, &t.thread_id)
+                                .is_some_and(|at| after(&at, &last))
+                        })
+                });
             }
             // killed, or failed on an error: its transcript stops mid-turn, but it told the
             // parent it's over
@@ -1200,8 +1209,8 @@ impl Engine {
                     .and_then(Value::as_str)
                     .map(str::to_string)
                     .or_else(|| tp.and_then(|p| last_reply(harness, p)));
-                if let Some(reply) = reply
-                    && let Some(q) = crate::decide::question_in(&reply)
+                if let Some(reply) = &reply
+                    && let Some(q) = crate::decide::question_in(reply)
                 {
                     let open = self
                         .ledger
@@ -1213,6 +1222,17 @@ impl Engine {
                         return self.wait_for_you(&sid, &q);
                     }
                     asked = Some(q);
+                } else if let Some(reply) = &reply
+                    && let Some(line) = crate::decide::waiting_on_you(reply)
+                {
+                    // not a question, but the next step is yours (sign in, a purchase, your go):
+                    // nudging about your own asks wouldn't move it
+                    let q = crate::decide::Question {
+                        text: line,
+                        options: Vec::new(),
+                        recommended: None,
+                    };
+                    return self.wait_for_you(&sid, &q);
                 }
             }
             // it stopped to wait for its helpers, not because it's done: they report back and
@@ -1472,6 +1492,9 @@ pub fn draft_for(remaining: &[crate::ledger::Todo]) -> String {
 }
 
 const SEE: &str = "what I see: ";
+
+/// A delegated task's report reaches its parent within this long of it finishing.
+const REPORT_WAIT_MIN: i64 = 5;
 
 /// A new ask waits this long after the last nudge, unless you spoke since.
 const REPEAT_AFTER_MIN: i64 = 15;
