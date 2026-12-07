@@ -243,7 +243,15 @@ impl Engine {
         };
         let chunk = String::from_utf8_lossy(&buf[..=end]).to_string();
         let n_lines = chunk.lines().count() as u64;
-        let events = transcript::parse(harness, path, &chunk, lines + 1);
+        let (events, shapes) = transcript::parse_noting(harness, path, &chunk, lines + 1);
+        for sh in shapes {
+            if self.ledger.note_shape(&sh.key, path, sh.line, sh.count)? {
+                eprintln!(
+                    "a transcript line Mimetic doesn't know yet: {} ({path}:{})",
+                    sh.key, sh.line
+                );
+            }
+        }
         let n = events.len();
         let judge_dir = crate::judge_cli::workdir();
         // the judge's own sessions are not chats to watch

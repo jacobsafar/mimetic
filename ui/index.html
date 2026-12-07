@@ -196,7 +196,9 @@ function renderFoot(){
   $("foot").innerHTML=`<span><i></i>Watching ${data.threads.length} ${data.threads.length===1?"chat":"chats"} · ${st.events} events seen, ${pct}% forgotten</span>`+
     (m.todos==="claude"?"<span>To-dos by Claude</span>":`<span class="warn" title="Add an Anthropic key in Mimetic's Settings">To-dos by stand-in rules</span>`)+
     (m.triage==="jev"?"<span>Triage by Jev</span>":`<span class="warn" title="Add a TypeSafe key in Mimetic's Settings">Triage by stand-in rules</span>`)+
-    `<span>${m.read_only?"Read-only":"Speaks for you in "+data.all.filter(x=>x.send).length+" "+(data.all.filter(x=>x.send).length===1?"chat":"chats")}</span>`;
+    `<span>${m.read_only?"Read-only":"Speaks for you in "+data.all.filter(x=>x.send).length+" "+(data.all.filter(x=>x.send).length===1?"chat":"chats")}</span>`+
+    // a harness changed how it writes its chats: Mimetic may be misreading them until it learns the new lines
+    ((data.shapes||[]).length?`<span class="warn" title="${esc(data.shapes.map(x=>x.key+" · "+x.count+"× · first "+fname(x.first_path)+":"+x.first_line).join("\n"))}">${data.shapes.length} transcript ${data.shapes.length===1?"format":"formats"} Mimetic doesn't read yet</span>`:"");
 }
 
 function todoHTML(t,x){

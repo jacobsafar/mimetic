@@ -8,6 +8,60 @@ use super::{SessionCtx, user_kind};
 use crate::model::{Event, EventKind, Harness, Pointer};
 use serde_json::Value;
 
+/// Codex line types Mimetic knows (read below, or bookkeeping).
+const KNOWN_TYPES: &[&str] = &[
+    "session_meta",
+    "turn_context",
+    "response_item",
+    "event_msg",
+    "compacted",
+    "token_usage_record",
+    "world_state",
+];
+
+/// event_msg payloads. The user's and agent's words are read (also as response items); the
+/// rest is progress and bookkeeping.
+const KNOWN_EVENTS: &[&str] = &[
+    "user_message",
+    "agent_message",
+    "context_compacted",
+    "agent_reasoning",
+    "agent_reasoning_raw_content",
+    "token_count",
+    "task_started",
+    "task_complete",
+    "turn_aborted",
+    "item_completed",
+    "item_started",
+    "thread_settings_applied",
+    "exec_command_begin",
+    "exec_command_end",
+    "patch_apply_begin",
+    "patch_apply_end",
+    "mcp_tool_call_begin",
+    "mcp_tool_call_end",
+    "web_search_begin",
+    "web_search_end",
+    "error",
+    "stream_error",
+    "plan_update",
+    "entered_review_mode",
+    "exited_review_mode",
+];
+
+/// response_item payloads.
+const KNOWN_ITEMS: &[&str] = &[
+    "message",
+    "reasoning",
+    "function_call",
+    "function_call_output",
+    "custom_tool_call",
+    "custom_tool_call_output",
+    "local_shell_call",
+    "web_search_call",
+    "additional_tools",
+];
+
 pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mut Vec<Event>) {
     let ts = v
         .get("timestamp")
@@ -57,6 +111,27 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         kind,
     };
     let pty = p.get("type").and_then(Value::as_str).unwrap_or("");
+    let known = match ty {
+        "event_msg" => KNOWN_EVENTS.contains(&pty),
+        "response_item" => KNOWN_ITEMS.contains(&pty),
+        _ => KNOWN_TYPES.contains(&ty),
+    };
+    if !known {
+        let pty = if pty.is_empty() { "(none)" } else { pty };
+        s.note(
+            match ty {
+                "event_msg" | "response_item" => format!("codex:{ty}:{pty}"),
+                _ => format!("codex:type:{ty}"),
+            },
+            line,
+        );
+    }
+    let said_by_user = (ty, pty) == ("event_msg", "user_message")
+        || ((ty, pty) == ("response_item", "message")
+            && p.get("role").and_then(Value::as_str) == Some("user"));
+    if said_by_user && let Some(tag) = super::unknown_tag(&text_of(p)) {
+        s.note(format!("codex:user_tag:{tag}"), line);
+    }
     match (ty, pty) {
         ("event_msg", "user_message") => user(s, &text_of(p), |k, s| out.push(mk(k, s))),
         ("response_item", "message") if p.get("role").and_then(Value::as_str) == Some("user") => {

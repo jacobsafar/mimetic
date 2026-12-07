@@ -12,6 +12,8 @@ pub struct State {
     pub stats: crate::engine::Stats,
     pub held: usize,
     pub threads: Vec<ThreadView>,
+    /// kinds of transcript line Mimetic doesn't know yet (a harness changed its format)
+    pub shapes: Vec<crate::ledger::ShapeRow>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +110,7 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
         stats: e.stats.clone(),
         held: e.attention.len(),
         threads,
+        shapes: e.ledger.shapes()?,
     })
 }
 

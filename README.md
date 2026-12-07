@@ -86,6 +86,11 @@ and Codex so it hears the moment an agent stops.
   come along with their thread as always) and threads from before you turned it on aren't. Stop watching
   one and it stays unwatched, even after T3 hands it to another account. A thread quiet for 30 days
   leaves the list.
+- **It tells you when a harness changes its format.** Claude Code, Codex and T3 Code change how
+  they write chats without warning, and a line read wrong fails quietly (a harness note taken for
+  your words, or your words never read). Mimetic notes each kind of line it has never seen, logs
+  it once, and the dashboard's footer says "1 transcript format Mimetic doesn't read yet", with
+  the kinds on hover.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
   a copy. The ledger is a SQLite file at `~/Library/Application Support/mimetic/ledger.db`.

@@ -140,7 +140,10 @@ impl Ledger {
              -- the dashboard and the drops ask for each thread's to-dos every couple of seconds
              CREATE INDEX IF NOT EXISTS todos_thread ON todos(thread_id, id);
              CREATE INDEX IF NOT EXISTS prompts_thread ON prompts(thread_id, id);
-             CREATE INDEX IF NOT EXISTS verdicts_thread ON verdicts(thread_id, id);",
+             CREATE INDEX IF NOT EXISTS verdicts_thread ON verdicts(thread_id, id);
+             -- kinds of transcript line Mimetic doesn't know (a harness changed its format)
+             CREATE TABLE IF NOT EXISTS shapes(key TEXT PRIMARY KEY, count INTEGER NOT NULL,
+               first_path TEXT NOT NULL, first_line INTEGER NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL);",
         )?;
         // added after the first spike; ignore "duplicate column" on databases that have them
         for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
@@ -706,6 +709,43 @@ impl Ledger {
         Ok(())
     }
 
+    /// Count `count` lines of a transcript line shape Mimetic doesn't know. True the first time
+    /// it's seen.
+    pub fn note_shape(&self, key: &str, path: &str, line: u64, count: u64) -> Result<bool> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = self.db.execute(
+            "UPDATE shapes SET count=count+?3, last_at=?2 WHERE key=?1",
+            rusqlite::params![key, now, count as i64],
+        )?;
+        if n > 0 {
+            return Ok(false);
+        }
+        self.db.execute(
+            "INSERT INTO shapes(key, count, first_path, first_line, first_at, last_at) VALUES(?1, ?5, ?2, ?3, ?4, ?4)",
+            rusqlite::params![key, path, line as i64, now, count as i64],
+        )?;
+        Ok(true)
+    }
+
+    /// The shapes Mimetic doesn't know, most seen first.
+    pub fn shapes(&self) -> Result<Vec<ShapeRow>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT key, count, first_path, first_line, first_at, last_at FROM shapes ORDER BY count DESC, key",
+        )?;
+        st.query_map([], |r| {
+            Ok(ShapeRow {
+                key: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u64,
+                first_path: r.get(2)?,
+                first_line: r.get::<_, i64>(3)? as u64,
+                first_at: r.get(4)?,
+                last_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+    }
+
     pub fn set_offset(&self, path: &str, bytes: u64, lines: u64) -> Result<()> {
         self.db.execute(
             "INSERT INTO offsets(path, bytes, lines) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=?2, lines=?3",
@@ -976,4 +1016,15 @@ fn real_path(p: &str) -> Option<String> {
     std::fs::canonicalize(p)
         .ok()
         .map(|r| r.to_string_lossy().to_string())
+}
+
+/// A kind of transcript line Mimetic doesn't know, how often it came, and where it first did.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ShapeRow {
+    pub key: String,
+    pub count: u64,
+    pub first_path: String,
+    pub first_line: u64,
+    pub first_at: String,
+    pub last_at: String,
 }

@@ -5,6 +5,135 @@ use super::{SessionCtx, user_kind};
 use crate::model::{Event, EventKind, Harness, Pointer};
 use serde_json::Value;
 
+/// Line types Claude Code writes that Mimetic knows: read below, or bookkeeping with nothing in
+/// it for Mimetic (requests, titles, modes, snapshots). Any other type is noted as a new shape.
+const KNOWN_TYPES: &[&str] = &[
+    "user",
+    "assistant",
+    "attachment",
+    "system",
+    "summary",
+    "queue-operation",
+    "api-request",
+    "api-request-blob",
+    "api-request-shape",
+    "last-prompt",
+    "custom-title",
+    "ai-title",
+    "agent-name",
+    "atis-latch",
+    "isolation-latch",
+    "bridge-session",
+    "session-owner",
+    "pr-link",
+    "frame-link",
+    "mode",
+    "permission-mode",
+    "data-flow-records",
+    "data-flow-incomplete",
+    "file-history-snapshot",
+    "file-history-delta",
+    "tools-used",
+    "relocated",
+    "cost-state",
+    "artifact-autoreact-ledger",
+    "artifact-comment-monitor",
+    "history-suppression",
+    "derived-from",
+    "fork-context-ref",
+    "agent-setting",
+    "worktree-state",
+    // a background job's own log: launched, started, then a result or a failure
+    "launched",
+    "started",
+    "result",
+    "failed",
+];
+
+/// Attachments Claude Code adds to a turn. Only `queued_command` (what you typed while the
+/// agent worked) is read; the rest are the harness's own context.
+const KNOWN_ATTACHMENTS: &[&str] = &[
+    "queued_command",
+    "total_tokens_reminder",
+    "deferred_tools_record",
+    "deferred_tools_delta",
+    "silent_turn_reminder",
+    "environment",
+    "prompt_snapshot",
+    "mcp_instructions_delta",
+    "remote_session_change",
+    "date",
+    "skill_listing",
+    "instructions",
+    "session_context",
+    "edited_text_file",
+    "model",
+    "credential_org",
+    "agent_listing_delta",
+    "auto_mode",
+    "hook_additional_context",
+    "file",
+    "compact_file_reference",
+    "command_permissions",
+    "thinking_drop",
+    "critical_system_reminder",
+    "goal_status",
+    "ultra_effort_enter",
+    "ultra_effort_exit",
+    "task_status",
+    "batching_reminder_sent",
+    "inlined_image_paths",
+    "invoked_skills",
+    "bash_output_audience_note",
+    "hook_blocking_error",
+    "read_truncation_notice",
+    "hook_permission_decision",
+    "hook_cancelled",
+    "hook_system_message",
+    "nested_memory",
+    "unknown_command_fallback",
+    "structured_output",
+    "task_reminder",
+    "todo_reminder",
+    "hook_success",
+    "hook_non_blocking_error",
+    "date_change",
+    "auto_mode_exit",
+    "skill_mention",
+    "pdf_reference",
+    "output_style",
+    "companion_intro",
+];
+
+/// System line subtypes. Only `compact_boundary` is read.
+const KNOWN_SYSTEM: &[&str] = &[
+    "compact_boundary",
+    "stop_hook_summary",
+    "turn_duration",
+    "bridge_status",
+    "informational",
+    "api_error",
+    "scheduled_task_fire",
+    "local_command",
+    "away_summary",
+    "model_refusal_fallback",
+];
+
+/// Content blocks in a message. Tool calls, results and text are read; the rest carry nothing
+/// Mimetic uses.
+const KNOWN_BLOCKS: &[&str] = &[
+    "text",
+    "tool_use",
+    "tool_result",
+    "thinking",
+    "redacted_thinking",
+    "image",
+    "document",
+    "server_tool_use",
+    "web_search_tool_result",
+    "fallback",
+];
+
 pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mut Vec<Event>) {
     if let Some(id) = v.get("sessionId").and_then(Value::as_str) {
         s.session_id = Some(id.to_string());
@@ -41,9 +170,35 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         kind,
     };
     let content = v.get("message").and_then(|m| m.get("content"));
+    if !KNOWN_TYPES.contains(&ty) {
+        s.note(
+            format!("claude:type:{}", if ty.is_empty() { "(none)" } else { ty }),
+            line,
+        );
+    }
+    if ty == "system" {
+        let st = v.get("subtype").and_then(Value::as_str).unwrap_or("(none)");
+        if !KNOWN_SYSTEM.contains(&st) {
+            s.note(format!("claude:system:{st}"), line);
+        }
+    }
+    // only the conversation's own lines: request logs carry blocks of their own
+    if (ty == "user" || ty == "assistant")
+        && let Some(Value::Array(blocks)) = content
+    {
+        for b in blocks {
+            let bt = b.get("type").and_then(Value::as_str).unwrap_or("(none)");
+            if !KNOWN_BLOCKS.contains(&bt) {
+                s.note(format!("claude:block:{bt}"), line);
+            }
+        }
+    }
     match ty {
         "user" => match content {
             Some(Value::String(text)) => {
+                if !meta && let Some(tag) = super::unknown_tag(text) {
+                    s.note(format!("claude:user_tag:{tag}"), line);
+                }
                 if !meta && let Some(k) = user_kind(text) {
                     out.push(mk(if sub { as_brief(k) } else { k }, s));
                 }
@@ -67,6 +222,9 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
                     }
                 }
                 let text = typed.join("\n");
+                if !meta && let Some(tag) = super::unknown_tag(&text) {
+                    s.note(format!("claude:user_tag:{tag}"), line);
+                }
                 if !meta && let Some(k) = user_kind(&text) {
                     out.push(mk(if sub { as_brief(k) } else { k }, s));
                 }
@@ -77,6 +235,13 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
         // queued command, never as a user line of its own
         "attachment" => {
             let a = v.get("attachment");
+            let at = a
+                .and_then(|a| a.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("(none)");
+            if !KNOWN_ATTACHMENTS.contains(&at) {
+                s.note(format!("claude:attachment:{at}"), line);
+            }
             let queued = a.and_then(|a| a.get("type")).and_then(Value::as_str)
                 == Some("queued_command")
                 && a.and_then(|a| a.get("commandMode"))
@@ -93,6 +258,9 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
             });
             if queued {
                 let text = block_text(a.and_then(|a| a.get("prompt")));
+                if !meta && let Some(tag) = super::unknown_tag(&text) {
+                    s.note(format!("claude:user_tag:{tag}"), line);
+                }
                 if !meta && let Some(k) = user_kind(&text) {
                     let harness = a.and_then(|a| a.get("rowSource")).and_then(Value::as_str)
                         == Some("harness");
