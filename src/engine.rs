@@ -363,9 +363,10 @@ impl Engine {
                 // another agent's brief: it names the thread, and what it asks for becomes this
                 // thread's to-dos (a sub-agent's job), never yours. In a chat you started, another
                 // agent speaking (a session's status, a coordinator's note) asks nothing of it
+                let yours = self.ledger.started_by_you(&tid)?;
                 self.ledger
                     .set_title(&tid, &title_of(strip_relay_tag(text)), "agent")?;
-                let added = if self.ledger.origin_of(&tid)?.as_deref() == Some("you") {
+                let added = if yours {
                     0
                 } else {
                     self.add_todos(&tid, strip_relay_tag(text), &ev.at, None)

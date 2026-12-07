@@ -359,22 +359,25 @@ impl Ledger {
     }
 
     /// Version 8: in a chat you started, what another agent said in your seat (a delegated task
-    /// reporting back, another session's status) was saved as asks. Those messages are read again
-    /// from their transcripts, and the ones that aren't yours are forgotten with their to-dos,
-    /// unless you marked one yourself. Your own messages have a time, so only those without one
-    /// are read.
+    /// reporting back, another session's status) was saved as asks. Messages without a time are
+    /// read again from their transcript line; one is forgotten with its to-dos (unless you marked
+    /// one yourself) only when that line still holds the saved text and isn't yours.
     fn drop_relayed_in_yours(&self) -> Result<usize> {
-        let rows: Vec<(i64, String, i64)> = {
+        let rows: Vec<(i64, String, i64, String)> = {
             let mut st = self.db.prepare_cached(
-                "SELECT p.id, p.path, p.line FROM prompts p JOIN threads t ON t.id=p.thread_id
-                 WHERE t.origin='you' AND p.at IS NULL ORDER BY p.path, p.line",
+                "SELECT p.id, p.path, p.line, p.text FROM prompts p JOIN threads t ON t.id=p.thread_id
+                 WHERE t.origin='you' AND t.title IS NOT NULL AND p.at IS NULL",
             )?;
-            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
                 .collect::<Result<_, _>>()?
         };
-        let mut by_path: std::collections::BTreeMap<String, Vec<(i64, u64)>> = Default::default();
-        for (id, path, line) in rows {
-            by_path.entry(path).or_default().push((id, line as u64));
+        let mut by_path: std::collections::BTreeMap<String, Vec<(i64, u64, String)>> =
+            Default::default();
+        for (id, path, line, text) in rows {
+            by_path
+                .entry(path)
+                .or_default()
+                .push((id, line as u64, text));
         }
         let mut gone = Vec::new();
         for (path, wanted) in by_path {
@@ -384,21 +387,34 @@ impl Ledger {
             let Ok(f) = std::fs::File::open(&path) else {
                 continue;
             };
-            let last = wanted.iter().map(|(_, l)| *l).max().unwrap_or(0);
+            let want: std::collections::HashSet<u64> = wanted.iter().map(|w| w.1).collect();
+            let last = want.iter().copied().max().unwrap_or(0);
             let mut lines: std::collections::HashMap<u64, String> = Default::default();
             use std::io::BufRead;
-            for (i, l) in std::io::BufReader::new(f).lines().enumerate() {
-                let n = i as u64 + 1;
-                if n > last {
+            let mut r = std::io::BufReader::new(f);
+            let mut buf = Vec::new();
+            let mut n = 0u64;
+            while n < last {
+                buf.clear();
+                if r.read_until(b'\n', &mut buf).unwrap_or(0) == 0 {
                     break;
                 }
-                let Ok(l) = l else { break };
-                if wanted.iter().any(|(_, w)| *w == n) {
-                    lines.insert(n, l);
+                n += 1;
+                if want.contains(&n) {
+                    let l = String::from_utf8_lossy(&buf);
+                    lines.insert(n, l.trim_end_matches(['\n', '\r']).to_string());
                 }
             }
-            for (id, n) in wanted {
+            for (id, n, text) in wanted {
                 let Some(raw) = lines.get(&n) else { continue };
+                // the line must still be the one the message came from (a rewritten transcript
+                // moves lines): its start appears in it, as JSON writes it
+                let snippet: String = text.trim().chars().take(80).collect();
+                let quoted = serde_json::to_string(&snippet).unwrap_or_default();
+                let quoted = quoted.trim_matches('"');
+                if quoted.is_empty() || !raw.contains(quoted) {
+                    continue;
+                }
                 let yours = crate::transcript::parse(harness, &path, raw, n)
                     .iter()
                     .any(|e| matches!(e.kind, crate::model::EventKind::UserPrompt { .. }));
@@ -739,12 +755,17 @@ impl Ledger {
             .any(|a| a > since))
     }
 
-    /// Who started a thread: "you", or "agent" for one another agent began.
-    pub fn origin_of(&self, id: &str) -> Result<Option<String>> {
+    /// Whether you started this thread: its first message, which named it, was yours.
+    pub fn started_by_you(&self, id: &str) -> Result<bool> {
         Ok(self
             .db
-            .query_row("SELECT origin FROM threads WHERE id=?1", [id], |r| r.get(0))
-            .optional()?)
+            .query_row(
+                "SELECT title IS NOT NULL AND origin='you' FROM threads WHERE id=?1",
+                [id],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(false))
     }
 
     /// When a thread last wrote to its transcript, and its harness.

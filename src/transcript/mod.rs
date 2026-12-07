@@ -100,7 +100,7 @@ pub fn is_relayed(text: &str) -> bool {
         || t.starts_with("The note below was written by the coordinator")
         || t.starts_with("<coordinator-relay")
         || t.starts_with("<relay from=")
-        // another session, or a task T3 Code delegated, speaking in the user's seat
+        // another session speaking in the user's seat
         || t.starts_with("Another Claude session sent a message")
         || t.starts_with("<cross-session-message")
         || t.starts_with("<agent-message")

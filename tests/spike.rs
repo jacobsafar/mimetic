@@ -2370,10 +2370,23 @@ async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
     let report = mk(
         serde_json::json!({"type":"user","sessionId":"mine","timestamp":"2026-12-02T10:05:00Z","message":{"role":"user","content":"Delegated task node:delegated-task:x (Review) in child thread thread:delegated-task:x [completed]:\nAdd contract tests in `menu.test.ts`"}}),
     );
-    std::fs::write(&p, format!("{you}{report}")).unwrap();
+    let again = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","timestamp":"2026-12-02T10:06:00Z","message":{"role":"user","content":"Delegated task node:delegated-task:y (Build) in child thread thread:delegated-task:y [completed]:\nKeep the old icon"}}),
+    );
+    // saved before messages had a time: yours all the same
+    let older = mk(
+        serde_json::json!({"type":"user","sessionId":"mine","timestamp":"2026-12-02T10:07:00Z","message":{"role":"user","content":"Fix the scroll jump"}}),
+    );
+    std::fs::write(&p, format!("{you}{report}{again}{older}")).unwrap();
+    let sub = dir.path().join("sub.jsonl");
+    let brief = mk(
+        serde_json::json!({"type":"user","sessionId":"sub","timestamp":"2026-12-02T10:01:00Z","message":{"role":"user","content":"Another Claude session sent a message: Draw the map tiles"}}),
+    );
+    std::fs::write(&sub, brief).unwrap();
     let path = p.to_string_lossy().to_string();
-    let at = |line| mimetic::model::Pointer {
-        path: path.clone(),
+    let sub_path = sub.to_string_lossy().to_string();
+    let at = |path: &str, line| mimetic::model::Pointer {
+        path: path.to_string(),
         line,
     };
     {
@@ -2383,7 +2396,7 @@ async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
         l.set_title("mine", "Add a cache for the menu", "you")
             .unwrap();
         let mine = l
-            .add_prompt("mine", "Add a cache for the menu", &at(1))
+            .add_prompt("mine", "Add a cache for the menu", &at(&path, 1))
             .unwrap()
             .unwrap();
         l.set_prompt_at(mine, "2026-12-02T10:00:00Z").unwrap();
@@ -2391,23 +2404,54 @@ async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
             .unwrap();
         // saved the old way: header cut, no time
         let r = l
-            .add_prompt("mine", "Add contract tests in `menu.test.ts`", &at(2))
+            .add_prompt(
+                "mine",
+                "Add contract tests in `menu.test.ts`",
+                &at(&path, 2),
+            )
             .unwrap();
         l.add_todo("mine", r, "Add contract tests in `menu.test.ts`")
             .unwrap();
+        // one you marked yourself stays, with its message
+        let r2 = l
+            .add_prompt("mine", "Keep the old icon", &at(&path, 3))
+            .unwrap();
+        let kept = l.add_todo("mine", r2, "Keep the old icon").unwrap();
+        l.mark_by_you(kept, false).unwrap();
+        let old = l
+            .add_prompt("mine", "Fix the scroll jump", &at(&path, 4))
+            .unwrap();
+        l.add_todo("mine", old, "Fix the scroll jump").unwrap();
+        // a sub-agent's brief gives its own thread its to-dos
+        l.upsert_thread("sub", "claude", None, Some(&sub_path), None)
+            .unwrap();
+        l.set_title("sub", "Draw the map tiles", "agent").unwrap();
+        let b = l
+            .add_prompt("sub", "Draw the map tiles", &at(&sub_path, 1))
+            .unwrap();
+        l.add_todo("sub", b, "Draw the map tiles").unwrap();
     }
     rusqlite::Connection::open(&db)
         .unwrap()
         .execute_batch("PRAGMA user_version=7")
         .unwrap();
     let e = engine_at(&db);
-    let left: Vec<String> = e
-        .ledger
-        .todos("mine")
-        .unwrap()
-        .into_iter()
-        .map(|t| t.text)
-        .collect();
-    assert_eq!(left, vec!["Add a cache for the menu"]);
-    assert_eq!(e.ledger.prompts("mine").unwrap().len(), 1);
+    let left = |id: &str| -> Vec<String> {
+        e.ledger
+            .todos(id)
+            .unwrap()
+            .into_iter()
+            .map(|t| t.text)
+            .collect()
+    };
+    assert_eq!(
+        left("mine"),
+        vec![
+            "Add a cache for the menu",
+            "Keep the old icon",
+            "Fix the scroll jump"
+        ]
+    );
+    assert_eq!(e.ledger.prompts("mine").unwrap().len(), 3);
+    assert_eq!(left("sub"), vec!["Draw the map tiles"]);
 }
