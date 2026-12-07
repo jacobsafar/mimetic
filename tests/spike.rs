@@ -2532,3 +2532,47 @@ async fn reports_saved_as_asks_in_your_chat_are_forgotten_once() {
     assert_eq!(e.ledger.prompts("mine").unwrap().len(), 3);
     assert_eq!(left("sub"), vec!["Draw the map tiles"]);
 }
+
+#[tokio::test]
+async fn outside_t3_code_a_stop_still_speaks_while_you_are_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("cli.jsonl");
+    let now = chrono::Utc::now();
+    let user = serde_json::json!({"type":"user","sessionId":"cli","timestamp":(now - chrono::Duration::minutes(2)).to_rfc3339(),"message":{"role":"user","content":"Add a cache for the menu"}});
+    let agent = serde_json::json!({"type":"assistant","sessionId":"cli","timestamp":now.to_rfc3339(),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"I looked at the menu code."}]}});
+    std::fs::write(&p, format!("{user}\n{agent}\n")).unwrap();
+    let mut e = engine();
+    e.ledger.set_watched(&["cli".to_string()]).unwrap();
+    e.ledger.set_sending("cli", true).unwrap();
+    let stop = serde_json::json!({"session_id":"cli","hook_event_name":"Stop","transcript_path":p.to_string_lossy(),"stop_hook_active":false});
+    let n = e.on_hook(Harness::Claude, &stop).await.unwrap().unwrap();
+    assert!(n.send, "only a stop can say it here, so it isn't held");
+}
+
+#[test]
+fn a_held_nudge_t3_took_counts_as_said() {
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt("t", "fix the scroll jump", &at)
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "fix the scroll jump")
+        .unwrap();
+    let n = e.on_stop_sending("t", true).unwrap().unwrap();
+    e.sent_held(&n, "t3-t", None).unwrap();
+    let kinds: Vec<String> = e
+        .ledger
+        .verdicts("t")
+        .unwrap()
+        .into_iter()
+        .map(|v| v.kind)
+        .collect();
+    assert!(kinds.ends_with(&["nudged".to_string(), "sent_in_t3".to_string()]));
+    assert!(e.on_stop_sending("t", true).unwrap().is_none());
+}
