@@ -844,8 +844,17 @@ impl Ledger {
             .collect()
     }
 
-    /// The threads you attached a drop to. Only these show on the dashboard.
+    /// The chats you watch. Only these show on the dashboard. The app sends its list every few
+    /// seconds; an unchanged list writes nothing, so the dashboard's cached answer stays good.
     pub fn set_watched(&self, ids: &[String]) -> Result<()> {
+        let want: std::collections::HashSet<&str> = ids.iter().map(String::as_str).collect();
+        let mut st = self.db.prepare_cached("SELECT thread_id FROM watched")?;
+        let have: std::collections::HashSet<String> = st
+            .query_map([], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<_>>()?;
+        if have.len() == want.len() && have.iter().all(|h| want.contains(h.as_str())) {
+            return Ok(());
+        }
         self.db.execute("DELETE FROM watched", [])?;
         for id in ids {
             self.db

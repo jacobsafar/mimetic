@@ -276,6 +276,34 @@ struct StateQuery {
     days: Option<i64>,
     /// true / 1 / yes
     all: Option<String>,
+    /// true / 1 / yes: each thread's name, state and where it runs, without its to-dos and events
+    brief: Option<String>,
+}
+
+/// What the Mac app reads every few seconds: enough to follow new chats and count the ones
+/// waiting on you, a small part of the full answer.
+const BRIEF_KEYS: &[&str] = &[
+    "id",
+    "title",
+    "app",
+    "state",
+    "parent",
+    "started",
+    "started_by",
+    "t3_thread",
+    "send",
+    "last_event_at",
+];
+
+fn brief(mut v: Value) -> Value {
+    if let Some(ts) = v.get_mut("threads").and_then(Value::as_array_mut) {
+        for t in ts {
+            if let Some(o) = t.as_object_mut() {
+                o.retain(|k, _| BRIEF_KEYS.contains(&k.as_str()));
+            }
+        }
+    }
+    v
 }
 
 async fn api_state(
@@ -284,14 +312,16 @@ async fn api_state(
 ) -> Json<Value> {
     let mut e = s.lock().await;
     let days = q.days.unwrap_or(7);
-    let all = q
-        .all
-        .as_deref()
-        .is_some_and(|a| matches!(a, "true" | "1" | "yes"));
-    // the drops ask every couple of seconds; build the answer again only when something changed
-    // (or once a minute, for the times in it)
+    let yes = |a: &Option<String>| {
+        a.as_deref()
+            .is_some_and(|a| matches!(a, "true" | "1" | "yes"))
+    };
+    let all = yes(&q.all);
+    let short = yes(&q.brief);
+    // the app and the dashboard ask every few seconds; build the answer again only when
+    // something changed (or once a minute, for the times in it)
     let key = e.state_key();
-    if let Some((k, at, v)) = e.state_cache.get(&(days, all))
+    if let Some((k, at, v)) = e.state_cache.get(&(days, all, short))
         && *k == key
         && at.elapsed() < std::time::Duration::from_secs(60)
     {
@@ -299,9 +329,14 @@ async fn api_state(
     }
     match mimetic::view::state(&e, days, all) {
         Ok(v) => {
-            let v = serde_json::to_value(v).unwrap_or_default();
-            e.state_cache
-                .insert((days, all), (key, std::time::Instant::now(), v.clone()));
+            let mut v = serde_json::to_value(v).unwrap_or_default();
+            if short {
+                v = brief(v);
+            }
+            e.state_cache.insert(
+                (days, all, short),
+                (key, std::time::Instant::now(), v.clone()),
+            );
             Json(v)
         }
         Err(err) => Json(json!({"error": err.to_string()})),
@@ -907,4 +942,23 @@ fn file_name(p: &str) -> String {
         .file_name()
         .map(|f| f.to_string_lossy().to_string())
         .unwrap_or_default()
+}
+
+#[cfg(test)]
+mod brief_tests {
+    use super::*;
+
+    #[test]
+    fn the_brief_answer_keeps_only_what_the_app_reads() {
+        let v = json!({"mode": {}, "threads": [{
+            "id": "a", "title": "Fix the login page", "app": "T3 Code", "state": "needs_you",
+            "todos": [{"text": "fix it"}], "seen": [{"text": "a long event"}], "why": "it asked you"
+        }]});
+        let b = brief(v);
+        let t = &b["threads"][0];
+        assert_eq!(t["title"], "Fix the login page");
+        assert_eq!(t["state"], "needs_you");
+        assert!(t.get("todos").is_none() && t.get("seen").is_none() && t.get("why").is_none());
+        assert!(b.get("mode").is_some());
+    }
 }

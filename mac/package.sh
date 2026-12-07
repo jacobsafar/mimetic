@@ -1,5 +1,5 @@
 #!/bin/bash
-# Builds Mimetic.app (the menu-bar app with the watcher inside it) and Mimetic-<version>.dmg.
+# Builds Mimetic.app (the Dock app with the watcher inside it) and Mimetic-<version>.dmg.
 #
 #   mac/package.sh            build the app and the .dmg into mac/build
 #   mac/package.sh --open     ...and open the app
