@@ -14,7 +14,7 @@ pub fn parse_noting(
     path: &str,
     text: &str,
     first_line: u64,
-) -> (Vec<Event>, Vec<Shape>) {
+) -> (Vec<Event>, Vec<Shape>, Option<String>) {
     let mut out = Vec::new();
     let mut session = SessionCtx::default();
     for (i, raw) in text.lines().enumerate() {
@@ -31,7 +31,7 @@ pub fn parse_noting(
             Harness::Codex => codex::parse_line(&v, path, line, &mut session, &mut out),
         }
     }
-    (out, session.shapes)
+    (out, session.shapes, session.cwd)
 }
 
 /// A kind of transcript line Mimetic doesn't know, like `claude:attachment:new_thing` or
@@ -60,8 +60,40 @@ impl SessionCtx {
     }
 }
 
-/// Tags that may open a message in the user's seat on purpose: what you pasted, kept as yours.
-const YOURS_TAGS: &[&str] = &["pasted_content"];
+/// Tags that may open a message in the user's seat on purpose: what you pasted (and HTML you
+/// pasted), kept as yours.
+const YOURS_TAGS: &[&str] = &[
+    "pasted_content",
+    "a",
+    "b",
+    "body",
+    "button",
+    "code",
+    "div",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "head",
+    "html",
+    "i",
+    "img",
+    "input",
+    "label",
+    "li",
+    "p",
+    "pre",
+    "script",
+    "section",
+    "span",
+    "style",
+    "svg",
+    "table",
+    "td",
+    "template",
+    "tr",
+    "ul",
+];
 
 /// The tag a user-seat message opens with when no rule knows it: a harness note Mimetic may be
 /// taking for your words. `None` for plain words and for every tag a rule above handles. Only a
@@ -165,6 +197,8 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("<artifact-content-authored-by-others")
         // a slash command's instructions, like a skill's
         || t.starts_with("<create-pr-command")
+        // Claude Code's note about its other sessions, in the user's seat
+        || t.starts_with("<side-sessions-event")
 }
 
 /// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs

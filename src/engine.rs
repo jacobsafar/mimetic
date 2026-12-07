@@ -243,14 +243,14 @@ impl Engine {
         };
         let chunk = String::from_utf8_lossy(&buf[..=end]).to_string();
         let n_lines = chunk.lines().count() as u64;
-        let (events, shapes) = transcript::parse_noting(harness, path, &chunk, lines + 1);
+        let (events, shapes, cwd) = transcript::parse_noting(harness, path, &chunk, lines + 1);
         let n = events.len();
         let judge_dir = crate::judge_cli::workdir();
-        let judges_own = events.iter().any(|ev| {
-            ev.cwd
-                .as_deref()
-                .is_some_and(|c| std::path::Path::new(c).starts_with(&judge_dir))
-        });
+        // the judge's own sessions, even a stretch of them with nothing else in it
+        let judges_own = cwd
+            .iter()
+            .chain(events.iter().filter_map(|ev| ev.cwd.as_ref()))
+            .any(|c| std::path::Path::new(c).starts_with(&judge_dir));
         // the judge's own sessions are not chats to watch
         let events: Vec<&Event> = events
             .iter()

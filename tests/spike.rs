@@ -2910,8 +2910,11 @@ fn notes_riding_along_and_new_harness_tags_are_not_your_words() {
     ] {
         assert_eq!(unknown_tag(known), None, "{known}");
     }
+    // Claude Code's note about its other sessions, behind reminders, isn't yours
+    assert!(user_kind("<system-reminder>x</system-reminder>\n<side-sessions-event kind=\"done\">a side session finished</side-sessions-event>").is_none());
     // ordinary text that happens to start with "<" isn't a tag
     for words in [
+        "<div class=\"a\">hi</div> why is this off",
         "<div> is misaligned on the settings page",
         "<https://example.com> is broken",
         "<Button onClick> fails, fix it",
@@ -2935,4 +2938,61 @@ fn notes_riding_along_and_new_harness_tags_are_not_your_words() {
     assert!(known_now("codex:event_msg:token_count"));
     assert!(!known_now("claude:attachment:brand_new_note"));
     assert!(!known_now("claude:user_tag:harness-ping"));
+}
+
+#[test]
+fn harness_notes_saved_as_yours_are_forgotten_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = |line: u64| mimetic::model::Pointer {
+        path: "chat.jsonl".into(),
+        line,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        l.upsert_thread("chat", "claude", None, Some("chat.jsonl"), None)
+            .unwrap();
+        // another session's event, saved as yours before the rule knew it
+        let ev = l
+            .add_prompt(
+                "chat",
+                "<side-sessions-event kind=\"done\">the side session finished the export</side-sessions-event>",
+                &at(1),
+            )
+            .unwrap();
+        l.add_todo("chat", ev, "Finish the export").unwrap();
+        // one you marked yourself keeps its message
+        let marked = l
+            .add_prompt(
+                "chat",
+                "<side-sessions-event kind=\"done\">rename the menu</side-sessions-event>",
+                &at(2),
+            )
+            .unwrap();
+        let kept = l.add_todo("chat", marked, "Rename the menu").unwrap();
+        l.mark_by_you(kept, false).unwrap();
+        // your own words that start with "<" stay
+        let mine = l
+            .add_prompt("chat", "<div> overlaps the footer, fix it", &at(3))
+            .unwrap();
+        l.add_todo("chat", mine, "Fix the div overlapping the footer")
+            .unwrap();
+    }
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=8")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("chat")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        left,
+        vec!["Rename the menu", "Fix the div overlapping the footer"]
+    );
+    assert_eq!(e.ledger.prompts("chat").unwrap().len(), 2);
 }

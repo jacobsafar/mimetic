@@ -270,8 +270,15 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 8 {
+        if v >= 9 {
             return Ok((0, 0));
+        }
+        // 8: harness notes found by the shape scan (another session's event, a slash command's
+        // instructions) stopped being yours
+        if v == 8 {
+            let d = self.drop_new_notes()?;
+            self.db.execute_batch("PRAGMA user_version=9")?;
+            return Ok((d, 0));
         }
         // 4 to 7: since then other agents speaking in a chat you started (7) stopped being asks,
         // rules to keep, deferring to the agent and helpers' reports (6) too, and harness notes in
@@ -282,7 +289,8 @@ impl Ledger {
                 d += self.drop_rules(reextract)? + self.drop_not_yours()?;
             }
             d += self.drop_relayed_in_yours()?;
-            self.db.execute_batch("PRAGMA user_version=8")?;
+            d += self.drop_new_notes()?;
+            self.db.execute_batch("PRAGMA user_version=9")?;
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -357,8 +365,49 @@ impl Ledger {
         dropped += self.drop_rules(reextract)?;
         dropped += self.drop_not_yours()?;
         dropped += self.drop_relayed_in_yours()?;
-        self.db.execute_batch("PRAGMA user_version=8")?;
+        dropped += self.drop_new_notes()?;
+        self.db.execute_batch("PRAGMA user_version=9")?;
         Ok((dropped, reopened))
+    }
+
+    /// Messages saved as yours that today's rules read as a harness note (they open with a tag a
+    /// rule now knows): forgotten, with their to-dos unless you marked one yourself. Returns how
+    /// many to-dos went.
+    fn drop_new_notes(&self) -> Result<usize> {
+        let rows: Vec<(i64, String)> = {
+            let mut st = self
+                .db
+                .prepare("SELECT id, text FROM prompts WHERE ltrim(text) LIKE '<%'")?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut dropped = 0;
+        let tx = self.db.unchecked_transaction()?;
+        for (pid, text) in rows {
+            if crate::transcript::user_kind(&text).is_some() {
+                continue;
+            }
+            let todos: Vec<(i64, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, evidence FROM todos WHERE prompt_id=?1")?;
+                st.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            // one you marked yourself keeps its message
+            let marked = todos.iter().any(|(_, ev)| {
+                serde_json::from_str::<Vec<Evidence>>(ev)
+                    .ok()
+                    .and_then(|e| e.last().map(|e| e.note.starts_with(YOU)))
+                    .unwrap_or(false)
+            });
+            if marked {
+                continue;
+            }
+            dropped += tx.execute("DELETE FROM todos WHERE prompt_id=?1", [pid])?;
+            tx.execute("DELETE FROM prompts WHERE id=?1", [pid])?;
+        }
+        tx.commit()?;
+        Ok(dropped)
     }
 
     /// Version 8: in a chat you started, what another agent said in your seat (a delegated task
