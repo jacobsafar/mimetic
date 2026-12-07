@@ -2421,6 +2421,27 @@ async fn another_agent_speaking_in_a_chat_you_started_asks_nothing_of_it() {
         serde_json::json!({"type":"user","sessionId":"mine","cwd":"/Users/you/acme","timestamp":"2026-12-02T10:05:00Z","message":{"role":"user","content":"Another Claude session sent a message:\n<cross-session-message from=\"uds:/tmp/x.sock\" from-name=\"Fix the map\">\nStatus: merged. Next, rebuild the tiles and refresh the course file.\n</cross-session-message>"}}),
     );
     std::fs::write(&p, format!("{you}{other}")).unwrap();
+}
+
+#[tokio::test]
+async fn what_you_type_while_the_agent_works_is_yours() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("busy.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let first = mk(
+        serde_json::json!({"type":"user","sessionId":"busy","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+    );
+    let enqueue = mk(
+        serde_json::json!({"type":"queue-operation","operation":"enqueue","sessionId":"busy","timestamp":"2026-12-02T10:01:00Z","content":"Also add a dark mode toggle"}),
+    );
+    let queued = mk(
+        serde_json::json!({"type":"attachment","sessionId":"busy","timestamp":"2026-12-02T10:01:00Z","attachment":{"type":"queued_command","prompt":"Also add a dark mode toggle","commandMode":"prompt"}}),
+    );
+    // a helper's report queued the same way is still not yours
+    let report = mk(
+        serde_json::json!({"type":"attachment","sessionId":"busy","timestamp":"2026-12-02T10:02:00Z","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>Fix: rename the flag.</result>\n</task-notification>","commandMode":"prompt"}}),
+    );
+    std::fs::write(&p, format!("{first}{enqueue}{queued}{report}")).unwrap();
     let mut e = engine();
     e.ingest_file(Harness::Claude, &p.to_string_lossy())
         .await
@@ -2428,6 +2449,9 @@ async fn another_agent_speaking_in_a_chat_you_started_asks_nothing_of_it() {
     let texts: Vec<String> = e
         .ledger
         .todos("mine")
+}
+
+        .todos("busy")
         .unwrap()
         .into_iter()
         .map(|t| t.text)
@@ -2639,4 +2663,16 @@ async fn a_delegated_task_whose_report_is_on_its_way_still_counts_as_working() {
     parent.push_str(&format!("{report}\n"));
     std::fs::write(&path, parent).unwrap();
     assert!(!e.helpers_busy("ask"));
+}
+
+    assert_eq!(
+        texts,
+        vec!["Add a cache for the menu", "Add a dark mode toggle"]
+    );
+    // and it counts as you speaking
+    assert!(
+        e.ledger
+            .you_spoke_since("busy", "2026-12-02T10:00:30Z")
+            .unwrap()
+    );
 }

@@ -73,6 +73,22 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
             }
             _ => {}
         },
+        // what you typed while the agent was working: Claude Code hands it over mid-turn as a
+        // queued command, never as a user line of its own
+        "attachment" => {
+            let a = v.get("attachment");
+            let queued = a.and_then(|a| a.get("type")).and_then(Value::as_str)
+                == Some("queued_command")
+                && a.and_then(|a| a.get("commandMode"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|m| m == "prompt");
+            if queued {
+                let text = block_text(a.and_then(|a| a.get("prompt")));
+                if !meta && let Some(k) = user_kind(&text) {
+                    out.push(mk(if sub { as_brief(k) } else { k }, s));
+                }
+            }
+        }
         "assistant" => {
             if let Some(Value::Array(blocks)) = content {
                 for b in blocks {
