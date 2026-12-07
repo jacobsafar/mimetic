@@ -375,9 +375,12 @@ impl Ledger {
     /// many to-dos went.
     fn drop_new_notes(&self) -> Result<usize> {
         let rows: Vec<(i64, String)> = {
-            let mut st = self
-                .db
-                .prepare("SELECT id, text FROM prompts WHERE ltrim(text) LIKE '<%'")?;
+            let mut st = self.db.prepare(
+                // only chats you started: a brief another agent wrote is saved without its
+                // relay label, and read alone could look like a note
+                "SELECT p.id, p.text FROM prompts p JOIN threads t ON t.id=p.thread_id
+                     WHERE t.origin='you' AND ltrim(p.text) LIKE '<%'",
+            )?;
             st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
                 .collect::<Result<_, _>>()?
         };
@@ -396,9 +399,7 @@ impl Ledger {
             // one you marked yourself keeps its message
             let marked = todos.iter().any(|(_, ev)| {
                 serde_json::from_str::<Vec<Evidence>>(ev)
-                    .ok()
-                    .and_then(|e| e.last().map(|e| e.note.starts_with(YOU)))
-                    .unwrap_or(false)
+                    .is_ok_and(|e| e.iter().any(|e| e.note.starts_with(YOU)))
             });
             if marked {
                 continue;
