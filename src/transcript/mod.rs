@@ -64,28 +64,42 @@ impl SessionCtx {
 const YOURS_TAGS: &[&str] = &["pasted_content"];
 
 /// The tag a user-seat message opens with when no rule knows it: a harness note Mimetic may be
-/// taking for your words. `None` for plain words and for every tag a rule above handles.
+/// taking for your words. `None` for plain words and for every tag a rule above handles. Only a
+/// lowercase tag that's closed later counts, so "<div> is off" or "<T> generic" aren't tags.
 pub fn unknown_tag(text: &str) -> Option<String> {
-    let t = text.trim_start();
+    // what's left once known notes are cut: a new note can sit right behind one
+    let cleaned = strip_blocks(text);
+    let t = cleaned.trim_start();
     let rest = t.strip_prefix('<')?;
     let name: String = rest
         .chars()
-        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
         .collect();
-    if name.is_empty() || !rest.as_bytes()[0].is_ascii_alphabetic() {
-        return None;
-    }
-    let cleaned = strip_blocks(t);
-    let c = cleaned.trim_start();
-    if YOURS_TAGS.contains(&name.as_str())
-        || STRIPPED.contains(&name.as_str())
-        || is_injected(c)
-        || is_relayed(c)
-        || !c.starts_with(&format!("<{name}"))
+    if !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || !rest[name.len()..].starts_with([' ', '>', '\n', '/'])
+        || !t.contains(&format!("</{name}"))
+        || YOURS_TAGS.contains(&name.as_str())
+        || is_injected(t)
+        || is_relayed(t)
     {
         return None;
     }
     Some(name)
+}
+
+/// Whether the current rules know a shape noted earlier (a later version learned it), so the
+/// dashboard stops warning about it.
+pub fn known_now(key: &str) -> bool {
+    let mut parts = key.splitn(3, ':');
+    let (Some(h), Some(kind), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    match (h, kind) {
+        (_, "user_tag") => unknown_tag(&format!("<{name}>x</{name}>")).is_none(),
+        ("claude", _) => claude::knows(kind, name),
+        ("codex", _) => codex::knows(kind, name),
+        _ => false,
+    }
 }
 
 /// Guess the harness from a transcript path.

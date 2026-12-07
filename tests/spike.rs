@@ -2910,8 +2910,29 @@ fn notes_riding_along_and_new_harness_tags_are_not_your_words() {
     ] {
         assert_eq!(unknown_tag(known), None, "{known}");
     }
+    // ordinary text that happens to start with "<" isn't a tag
+    for words in [
+        "<div> is misaligned on the settings page",
+        "<https://example.com> is broken",
+        "<Button onClick> fails, fix it",
+        "<T> should be generic",
+    ] {
+        assert_eq!(unknown_tag(words), None, "{words}");
+    }
     assert_eq!(
         unknown_tag("<harness-ping kind=\"tick\">wake up</harness-ping>").as_deref(),
         Some("harness-ping")
     );
+    // a new note right behind a known one is still found
+    assert_eq!(
+        unknown_tag("<ide_opened_file>a.rs</ide_opened_file>\n<brand-new>x</brand-new>").as_deref(),
+        Some("brand-new")
+    );
+    // a shape a later version learned stops showing
+    use mimetic::transcript::known_now;
+    assert!(known_now("claude:attachment:queued_command"));
+    assert!(known_now("claude:user_tag:create-pr-command"));
+    assert!(known_now("codex:event_msg:token_count"));
+    assert!(!known_now("claude:attachment:brand_new_note"));
+    assert!(!known_now("claude:user_tag:harness-ping"));
 }

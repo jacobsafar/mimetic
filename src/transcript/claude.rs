@@ -134,6 +134,17 @@ const KNOWN_BLOCKS: &[&str] = &[
     "fallback",
 ];
 
+/// Whether this kind of line (as noted in a shape key) is one Mimetic knows.
+pub fn knows(kind: &str, name: &str) -> bool {
+    match kind {
+        "type" => KNOWN_TYPES.contains(&name),
+        "attachment" => KNOWN_ATTACHMENTS.contains(&name),
+        "system" => KNOWN_SYSTEM.contains(&name),
+        "block" => KNOWN_BLOCKS.contains(&name),
+        _ => false,
+    }
+}
+
 pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mut Vec<Event>) {
     if let Some(id) = v.get("sessionId").and_then(Value::as_str) {
         s.session_id = Some(id.to_string());

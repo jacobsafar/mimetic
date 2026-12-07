@@ -17,6 +17,7 @@ const KNOWN_TYPES: &[&str] = &[
     "compacted",
     "token_usage_record",
     "world_state",
+    "compaction",
 ];
 
 /// event_msg payloads. The user's and agent's words are read (also as response items); the
@@ -47,6 +48,17 @@ const KNOWN_EVENTS: &[&str] = &[
     "plan_update",
     "entered_review_mode",
     "exited_review_mode",
+    "session_configured",
+    "background_event",
+    "turn_diff",
+    "agent_message_delta",
+    "agent_reasoning_delta",
+    "exec_command_output_delta",
+    "undo_started",
+    "undo_completed",
+    "thread_rolled_back",
+    "shutdown_complete",
+    "view_image_tool_call",
 ];
 
 /// response_item payloads.
@@ -60,7 +72,21 @@ const KNOWN_ITEMS: &[&str] = &[
     "local_shell_call",
     "web_search_call",
     "additional_tools",
+    "ghost_snapshot",
+    "compaction",
+    "view_image_tool_call",
+    "image_generation_call",
 ];
+
+/// Whether this kind of line (as noted in a shape key) is one Mimetic knows.
+pub fn knows(kind: &str, name: &str) -> bool {
+    match kind {
+        "type" => KNOWN_TYPES.contains(&name),
+        "event_msg" => KNOWN_EVENTS.contains(&name),
+        "response_item" => KNOWN_ITEMS.contains(&name),
+        _ => false,
+    }
+}
 
 pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mut Vec<Event>) {
     let ts = v

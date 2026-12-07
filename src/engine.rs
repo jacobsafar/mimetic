@@ -244,16 +244,13 @@ impl Engine {
         let chunk = String::from_utf8_lossy(&buf[..=end]).to_string();
         let n_lines = chunk.lines().count() as u64;
         let (events, shapes) = transcript::parse_noting(harness, path, &chunk, lines + 1);
-        for sh in shapes {
-            if self.ledger.note_shape(&sh.key, path, sh.line, sh.count)? {
-                eprintln!(
-                    "a transcript line Mimetic doesn't know yet: {} ({path}:{})",
-                    sh.key, sh.line
-                );
-            }
-        }
         let n = events.len();
         let judge_dir = crate::judge_cli::workdir();
+        let judges_own = events.iter().any(|ev| {
+            ev.cwd
+                .as_deref()
+                .is_some_and(|c| std::path::Path::new(c).starts_with(&judge_dir))
+        });
         // the judge's own sessions are not chats to watch
         let events: Vec<&Event> = events
             .iter()
@@ -277,6 +274,18 @@ impl Engine {
         }
         self.ledger
             .set_offset(path, bytes + end as u64 + 1, lines + n_lines)?;
+        // noted once the lines are read for good (a pass that failed reads them again); only a
+        // note, so it never stops the reading
+        for sh in shapes.iter().filter(|_| !judges_own) {
+            match self.ledger.note_shape(&sh.key, path, sh.line, sh.count) {
+                Ok(true) => eprintln!(
+                    "a transcript line Mimetic doesn't know yet: {} ({path}:{})",
+                    sh.key, sh.line
+                ),
+                Ok(false) => {}
+                Err(e) => eprintln!("couldn't note a transcript shape: {e}"),
+            }
+        }
         Ok(n)
     }
 
