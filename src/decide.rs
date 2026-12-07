@@ -51,6 +51,116 @@ const ASKING: &[&str] = &[
     "or should",
 ];
 
+/// What an agent says when the next step is yours: something only you can do (sign in, buy,
+/// send a key), or your go.
+const YOUR_TURN: &[&str] = &[
+    "waiting on you",
+    "waiting for you",
+    "waiting on your",
+    "waiting for your",
+    "needs your go",
+    "need your go",
+    "needs your ok",
+    "need your ok",
+    "needs your approval",
+    "need your approval",
+    "needs you to",
+    "need you to",
+    "i need from you",
+    "in your terminal",
+    "then tell me",
+    "and tell me",
+    "tell me when",
+    "once you've",
+    "once you have",
+    "when you're ready",
+];
+
+/// Words that turn a hand-over around ("nothing is waiting on you").
+const NOT: &[&str] = &["nothing", "no", "not", "never", "none"];
+
+/// Whether the clause right before a cue turns it around: a negation among its last three
+/// words, in the same clause ("there's nothing I need from you", not "I couldn't, so it needs
+/// your go").
+fn negated(before: &str) -> bool {
+    let clause = before
+        .rsplit(['.', ';', ':', ',', '\u{2014}', '!', '?'])
+        .next()
+        .unwrap_or("");
+    clause.split_whitespace().rev().take(3).any(|w| {
+        let w = w.replace('\u{2019}', "'");
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+        let w = w.strip_suffix("'s").unwrap_or(w);
+        NOT.contains(&w) || w.ends_with("n't")
+    })
+}
+
+/// An offer to carry on with what's already asked: that gets the nudge, not a wait.
+const CARRY_ON: &[&str] = &[
+    "continue",
+    "carry on",
+    "keep going",
+    "proceed",
+    "the rest",
+    "remaining",
+    "finish",
+];
+
+/// The line where the agent hands the next step to you, if its last message ends that way
+/// ("Two things are still waiting on you", "run this in your terminal, then tell me"). It must
+/// be near the end, or followed only by a list (what it needs). Quoted and code text don't
+/// count: that's the agent describing words, not saying them.
+pub fn waiting_on_you(reply: &str) -> Option<String> {
+    let mut fenced = false;
+    let lines: Vec<&str> = reply
+        .lines()
+        .map(str::trim)
+        .filter(|l| {
+            if l.starts_with("```") {
+                fenced = !fenced;
+                return false;
+            }
+            !fenced && !l.is_empty()
+        })
+        .collect();
+    let tail = lines.len().saturating_sub(12);
+    (tail..lines.len()).rev().find_map(|i| {
+        let near = i + 6 >= lines.len() || lines[i + 1..].iter().all(|l| is_option(l));
+        if !near {
+            return None;
+        }
+        let low = unquoted(&lines[i].to_lowercase().replace('\u{2019}', "'"));
+        // every cue on the line counts: one that's turned around ("nothing is waiting on you")
+        // or a soft one beside an offer to carry on doesn't hide a hard one later
+        let offer = CARRY_ON.iter().any(|c| low.contains(c));
+        let handed = YOUR_TURN.iter().any(|cue| {
+            low.match_indices(cue).any(|(at, _)| {
+                let soft = matches!(*cue, "tell me when" | "when you're ready");
+                !(negated(&low[..at]) || (soft && offer))
+            })
+        });
+        if !handed {
+            return None;
+        }
+        Some(crate::model::clip(&clean(lines[i]), 200))
+    })
+}
+
+/// A line without what's in backticks or double quotes.
+fn unquoted(l: &str) -> String {
+    let mut out = String::new();
+    let mut inside: Option<char> = None;
+    for c in l.chars() {
+        match inside {
+            Some(q) if c == q || (q == '\u{201c}' && c == '\u{201d}') => inside = None,
+            Some(_) => {}
+            None if matches!(c, '`' | '"' | '\u{201c}') => inside = Some(c),
+            None => out.push(c),
+        }
+    }
+    out
+}
+
 /// The question the agent stopped on, if its last message ends by asking you one.
 pub fn question_in(reply: &str) -> Option<Question> {
     let lines: Vec<&str> = reply
@@ -289,6 +399,48 @@ mod tests {
                 "Why did it fail? The path was wrong. Fixed it and the tests pass now.\nAll green."
             )
             .is_none()
+        );
+    }
+
+    #[test]
+    fn a_step_handed_to_you_is_your_turn() {
+        for msg in [
+            "I couldn't run them.\n\nRun `cargo login` in your terminal and tell me when it's done.",
+            "The site is live.\n\nTwo things are still waiting on you:\n- buy the test pack\n- refund it",
+            "Built and passing. It's on a branch, waiting for your look before I open a PR.",
+        ] {
+            assert!(waiting_on_you(msg).is_some(), "{msg}");
+        }
+        assert!(waiting_on_you("Done. The build passes and the toast stays open.").is_none());
+        for msg in [
+            "All done, tests pass. Nothing is waiting on you.",
+            "Shipped. There's nothing I need from you.",
+            // an offer to carry on gets the nudge, like the question
+            "Finished the first two. Tell me when you want me to continue with the rest.",
+            // describing the words, not saying them
+            "- added a check for `needs your go` and \"in your terminal\"",
+            // a hand-over early on, then a long report
+            "Run this in your terminal first.\n1\n2\n3\n4\n5\n6\n7\nAll green now.",
+            "```\nrun it in your terminal\n```\nDone.",
+            "All merged. Nothing's waiting on you.",
+            "Done; nothing\u{2019}s waiting on you.",
+            "Deployed. There isn't anything waiting on you.",
+            "Merged on green, so I don't need your approval.",
+        ] {
+            assert!(waiting_on_you(msg).is_none(), "{msg}");
+        }
+        for msg in [
+            "I couldn't sign in for you, so it needs your go.",
+            "I cannot grant it myself: waiting on you to accept the invite.",
+            "No rush. Once you've signed in, run it in your terminal and tell me.",
+            "I don't have access to the console; this needs your approval.",
+            "When you're ready, run the login in your terminal and I'll finish the rest.",
+        ] {
+            assert!(waiting_on_you(msg).is_some(), "{msg}");
+        }
+        assert!(
+            waiting_on_you("I'm waiting on CI for the second shard; I'll merge once it's green.")
+                .is_none()
         );
     }
 

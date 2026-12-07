@@ -193,6 +193,28 @@ pub fn last_report(parent: &str, task_id: &str) -> Option<(String, String)> {
     Some((status, at))
 }
 
+/// When a task T3 Code delegated last reported back to its parent ("Delegated task node: … in
+/// child thread <thread id> [completed]:" in the parent's transcript).
+pub fn delegate_reported(parent: &str, thread_id: &str) -> Option<String> {
+    let text = tail(parent, 4 * 1024 * 1024)?;
+    let needle = format!("child thread {thread_id} [");
+    text.lines()
+        .rev()
+        .filter(|l| l.contains("Delegated task node:") && l.contains(&needle))
+        .find_map(|l| {
+            let v: Value = serde_json::from_str(l).ok()?;
+            // a report that came while the parent was busy is queued as an attachment
+            let queued =
+                v.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command");
+            match v.get("type").and_then(Value::as_str) {
+                Some("user") => {}
+                Some("attachment") if queued => {}
+                _ => return None,
+            }
+            v.get("timestamp")?.as_str().map(str::to_string)
+        })
+}
+
 fn block_text(c: Option<&Value>) -> String {
     match c {
         Some(Value::String(s)) => s.clone(),

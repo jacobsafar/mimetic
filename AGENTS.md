@@ -18,7 +18,8 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
    sub-agents are still working, and each ask only once (a new one waits 15 minutes after the
    last nudge unless the person wrote since). In a T3 Code chat the person is in (wrote in the
    last 15 minutes) it's held, and goes once they've been away that long. When the agent stops to ask
-   you something, Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to
+   you something, or hands you the next step ("run this in your terminal", "needs your go"),
+   Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to
    carry on?" with your to-dos open gets the nudge, never a yes). Nothing else is sent.
 2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge
    (then only through their own Claude Code or Codex CLI) or adds a TypeSafe key for Jev (then
