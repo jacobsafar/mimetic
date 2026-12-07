@@ -2640,3 +2640,159 @@ async fn a_delegated_task_whose_report_is_on_its_way_still_counts_as_working() {
     std::fs::write(&path, parent).unwrap();
     assert!(!e.helpers_busy("ask"));
 }
+
+#[tokio::test]
+async fn what_you_type_while_the_agent_works_is_yours() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("busy.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let first = mk(
+        serde_json::json!({"type":"user","sessionId":"busy","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+    );
+    let enqueue = mk(
+        serde_json::json!({"type":"queue-operation","operation":"enqueue","sessionId":"busy","timestamp":"2026-12-02T10:01:00Z","content":"Also add a dark mode toggle"}),
+    );
+    let queued = mk(
+        serde_json::json!({"type":"attachment","sessionId":"busy","timestamp":"2026-12-02T10:01:00Z","attachment":{"type":"queued_command","prompt":"Also add a dark mode toggle","commandMode":"prompt"}}),
+    );
+    // a helper's report queued the same way is still not yours
+    let report = mk(
+        serde_json::json!({"type":"attachment","sessionId":"busy","timestamp":"2026-12-02T10:02:00Z","attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n<result>Fix: rename the flag.</result>\n</task-notification>","commandMode":"prompt"}}),
+    );
+    std::fs::write(&p, format!("{first}{enqueue}{queued}{report}")).unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let texts: Vec<String> = e
+        .ledger
+        .todos("busy")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Add a cache for the menu", "Add a dark mode toggle"]
+    );
+    // and it counts as you speaking
+    assert!(
+        e.ledger
+            .you_spoke_since("busy", "2026-12-02T10:00:30Z")
+            .unwrap()
+    );
+}
+
+#[tokio::test]
+async fn only_what_you_queued_yourself_is_yours() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("q.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let lines = [
+        serde_json::json!({"type":"user","sessionId":"q","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+        // a helper's report, in the mode it really comes in
+        serde_json::json!({"type":"attachment","sessionId":"q","timestamp":"2026-12-02T10:01:00Z","attachment":{"type":"queued_command","commandMode":"task-notification","prompt":"Fix the flag name"}}),
+        // written by the harness
+        serde_json::json!({"type":"attachment","sessionId":"q","timestamp":"2026-12-02T10:02:00Z","attachment":{"type":"queued_command","commandMode":"prompt","isMeta":true,"rowSource":"harness","prompt":"Rename the settings tab"}}),
+        // another session's message
+        serde_json::json!({"type":"attachment","sessionId":"q","timestamp":"2026-12-02T10:03:00Z","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"peer"},"prompt":"Delete the old icons"}}),
+        // yours, with a screenshot
+        serde_json::json!({"type":"attachment","sessionId":"q","timestamp":"2026-12-02T10:04:00Z","attachment":{"type":"queued_command","commandMode":"prompt","origin":{"kind":"human"},"prompt":[{"type":"image","source":{}},{"type":"text","text":"Make the header sticky"}]}}),
+        // only a screenshot: nothing to do
+        serde_json::json!({"type":"attachment","sessionId":"q","timestamp":"2026-12-02T10:05:00Z","attachment":{"type":"queued_command","commandMode":"prompt","prompt":[{"type":"image","source":{}}]}}),
+    ];
+    std::fs::write(&p, lines.iter().map(|v| mk(v.clone())).collect::<String>()).unwrap();
+    assert_eq!(
+        mimetic::transcript::claude::mid_turn(&p.to_string_lossy()),
+        Some(true),
+        "a queued message at the end means it's about to work"
+    );
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let texts: Vec<String> = e
+        .ledger
+        .todos("q")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        texts,
+        vec!["Add a cache for the menu", "Make the header sticky"]
+    );
+}
+
+#[tokio::test]
+async fn a_follow_up_queued_for_a_sub_agent_is_its_brief() {
+    let dir = tempfile::tempdir().unwrap();
+    let sub_dir = dir.path().join("p").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let p = sub_dir.join("agent-s1.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let first = mk(
+        serde_json::json!({"type":"user","sessionId":"p","isSidechain":true,"timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Draw the map tiles"}}),
+    );
+    let follow = mk(
+        serde_json::json!({"type":"attachment","sessionId":"p","isSidechain":true,"timestamp":"2026-12-02T10:01:00Z","attachment":{"type":"queued_command","isMeta":true,"origin":{"kind":"coordinator"},"prompt":"Also draw the bunker tiles"}}),
+    );
+    std::fs::write(&p, format!("{first}{follow}")).unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let texts: Vec<String> = e
+        .ledger
+        .todos("p/agent-s1")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert!(texts.iter().any(|t| t.contains("bunker")), "{texts:?}");
+    assert!(e.ledger.todos("p").unwrap().is_empty(), "not yours");
+}
+
+#[tokio::test]
+async fn a_queued_message_doesnt_cut_off_the_proof_for_the_ask_before_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("w.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let lines = [
+        serde_json::json!({"type":"user","sessionId":"w","timestamp":"2026-12-02T10:00:00Z","message":{"role":"user","content":"Add a cache for the menu"}}),
+        serde_json::json!({"type":"attachment","sessionId":"w","timestamp":"2026-12-02T10:01:00Z","attachment":{"type":"queued_command","commandMode":"prompt","prompt":"Also add a dark mode toggle"}}),
+        serde_json::json!({"type":"assistant","sessionId":"w","timestamp":"2026-12-02T10:02:00Z","message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"1","name":"Bash","input":{"command":"cargo test menu_cache"}}]}}),
+        serde_json::json!({"type":"user","sessionId":"w","timestamp":"2026-12-02T10:03:00Z","message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"test menu_cache_hits ... ok"}]}}),
+    ];
+    std::fs::write(&p, lines.iter().map(|v| mk(v.clone())).collect::<String>()).unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    // the judge looked once; then a long stretch of other work pushes the first ask out of
+    // "lately", so the work right after it is what shows it
+    e.review_prompt("w").unwrap();
+    let more: String = (0..mimetic::engine::SEEN_CAP + 10)
+        .map(|i| {
+            mk(serde_json::json!({"type":"assistant","sessionId":"w","timestamp":"2026-12-02T10:10:00Z","message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":format!("Working on the toggle, step {i}.")}]}}))
+        })
+        .collect();
+    let mut text = std::fs::read_to_string(&p).unwrap();
+    text.push_str(&more);
+    std::fs::write(&p, text).unwrap();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let (prompt, _) = e.review_prompt("w").unwrap().unwrap();
+    let first = prompt
+        .find("after to-do 1:")
+        .expect("work after the first ask");
+    let end = prompt[first..]
+        .find("after to-do 2:")
+        .or_else(|| prompt[first..].find("WHAT HAPPENED LATELY"))
+        .map_or(prompt.len(), |i| first + i);
+    assert!(
+        prompt[first..end].contains("menu_cache_hits"),
+        "the work after the first ask was cut off at the queued message:\n{prompt}"
+    );
+}

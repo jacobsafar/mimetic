@@ -73,6 +73,39 @@ pub fn parse_line(v: &Value, path: &str, line: u64, s: &mut SessionCtx, out: &mu
             }
             _ => {}
         },
+        // what you typed while the agent was working: Claude Code hands it over mid-turn as a
+        // queued command, never as a user line of its own
+        "attachment" => {
+            let a = v.get("attachment");
+            let queued = a.and_then(|a| a.get("type")).and_then(Value::as_str)
+                == Some("queued_command")
+                && a.and_then(|a| a.get("commandMode"))
+                    .and_then(Value::as_str)
+                    .is_none_or(|m| m == "prompt");
+            // written by the harness or sent by another session or agent: never yours, though
+            // another agent's message still reads as relayed
+            let not_you = a.is_some_and(|a| {
+                a.get("isMeta").and_then(Value::as_bool) == Some(true)
+                    || a.get("rowSource").and_then(Value::as_str) == Some("harness")
+                    || a.pointer("/origin/kind")
+                        .and_then(Value::as_str)
+                        .is_some_and(|k| k != "human")
+            });
+            if queued {
+                let text = block_text(a.and_then(|a| a.get("prompt")));
+                if !meta && let Some(k) = user_kind(&text) {
+                    let harness = a.and_then(|a| a.get("rowSource")).and_then(Value::as_str)
+                        == Some("harness");
+                    if sub {
+                        if !harness {
+                            out.push(mk(as_brief(k), s));
+                        }
+                    } else if !not_you || matches!(k, EventKind::Relayed { .. }) {
+                        out.push(mk(k, s));
+                    }
+                }
+            }
+        }
         "assistant" => {
             if let Some(Value::Array(blocks)) = content {
                 for b in blocks {
@@ -156,6 +189,13 @@ pub fn mid_turn(path: &str) -> Option<bool> {
                 return Some(stop == Some("tool_use") || (stop.is_none() && calls));
             }
             Some("user") => return Some(true),
+            // a message queued for it: it's about to pick it up
+            Some("attachment")
+                if v.pointer("/attachment/type").and_then(Value::as_str)
+                    == Some("queued_command") =>
+            {
+                return Some(true);
+            }
             _ => continue,
         }
     }
