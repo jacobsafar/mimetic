@@ -560,17 +560,16 @@ async fn t3_titles(shared: Shared) {
                 "mimetic: nudged {} (held while you were here): {}",
                 n.thread, n.draft
             );
-            match mimetic::t3::send(&tid, &n.message()).await {
-                Ok(_) => {
-                    let mut e = shared.lock().await;
-                    e.spoke_in_t3.insert(n.thread.clone());
-                    let _ = e.ledger.verdict(&n.thread, "sent_in_t3", &tid);
-                }
+            let err = match mimetic::t3::send(&tid, &n.message()).await {
+                Ok(_) => None,
                 Err(err) => {
                     eprintln!("mimetic: couldn't send through T3 Code: {err:#}");
-                    let e = shared.lock().await;
-                    let _ = e.ledger.verdict(&n.thread, "unsent", &format!("{err:#}"));
+                    Some(format!("{err:#}"))
                 }
+            };
+            let mut e = shared.lock().await;
+            if let Err(err) = e.sent_held(&n, &tid, err) {
+                eprintln!("mimetic: couldn't record the held nudge: {err:#}");
             }
         }
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;

@@ -148,13 +148,16 @@ fn view(
             .rev()
             .take_while(|v| v.kind != "nudged")
             .any(|v| v.kind == "sent_in_t3");
-    // held at the last stop because you were in the chat
+    // held at the last stop because you were in the chat, and not yet let go (you wrote since,
+    // which makes it "working", or it's an hour old)
     let held = t
         .verdicts
         .iter()
         .rev()
         .find(|v| v.kind == "nudged" || v.kind == "held")
-        .is_some_and(|v| v.kind == "held");
+        .filter(|v| v.kind == "held")
+        .and_then(|v| chrono::DateTime::parse_from_rfc3339(&v.at).ok())
+        .is_some_and(|at| (now - at.with_timezone(&chrono::Utc)).num_minutes() < 60);
     let (state, why) = if t.state == "needs_you" {
         (
             "needs_you",
@@ -192,7 +195,7 @@ fn view(
                 } else if spoke.is_some() {
                     "Mimetic spoke up as you, and the agent got it as Stop hook feedback (your chat shows it as a hook note, not as your message)."
                 } else if held {
-                    "You're in the chat, so Mimetic is holding its nudge; in T3 Code it goes if you step away for a while."
+                    "You're in the chat, so Mimetic is holding its nudge; it goes if you step away for 15 minutes."
                 } else {
                     "Mimetic would speak up."
                 }

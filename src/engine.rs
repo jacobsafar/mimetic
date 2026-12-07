@@ -550,7 +550,7 @@ impl Engine {
             .collect();
         let open: Vec<crate::ledger::Todo> = open
             .into_iter()
-            .filter(|t| !asked.contains(ask_line(t).as_str()))
+            .filter(|t| !ask_names(t).iter().any(|a| asked.contains(a.as_str())))
             .collect();
         if open.is_empty() {
             return Ok(None);
@@ -1235,7 +1235,12 @@ impl Engine {
             };
             // you wrote minutes ago: you're in the chat and can read its answer yourself. The
             // nudge is held; in a T3 Code chat it goes later if you've stepped away (`due_held`)
-            if sending && self.you_are_here(&sid)? {
+            // (only in T3 Code, where a held nudge can go later; elsewhere only a stop can say it)
+            let t3_chat = self
+                .t3
+                .get(&sid)
+                .is_some_and(|t| !t.subagent && !t.archived);
+            if sending && t3_chat && self.you_are_here(&sid)? {
                 self.ledger.verdict(&sid, "held", &n.draft)?;
                 return Ok(Some(n));
             }
@@ -1256,8 +1261,9 @@ impl Engine {
 
     /// Nudges held because you were in the chat, now due: in a T3 Code chat with sending on,
     /// you haven't written for a while, the agent is still at rest where it stopped and its
-    /// helpers aren't working. Each is recorded as said; the caller sends it through T3 Code.
-    /// A held nudge you answered yourself, or one an hour old, is let go.
+    /// helpers aren't working. The caller sends each through T3 Code and records it as said
+    /// (`sent_held`), or as unsent. A held nudge you answered yourself, or one an hour old, is
+    /// let go.
     pub fn due_held(&mut self) -> Result<Vec<Nudge>> {
         let watched = self.ledger.watched()?;
         let mut out = Vec::new();
@@ -1307,11 +1313,28 @@ impl Engine {
             self.held_done.insert(h.at.clone());
             if let Some(mut n) = self.on_stop_sending(&sid, true)? {
                 n.send = true;
-                self.ledger.verdict(&sid, "nudged", &n.draft)?;
+                // its next stop is the agent's answer, even one that comes before T3 confirms
+                self.spoke_in_t3.insert(sid.clone());
                 out.push(n);
             }
         }
         Ok(out)
+    }
+
+    /// A held nudge went through T3 Code (`thread_id`), or didn't (`err`): only one that went
+    /// counts as said; one that didn't is asked again at the next stop.
+    pub fn sent_held(&mut self, n: &Nudge, thread_id: &str, err: Option<String>) -> Result<()> {
+        match err {
+            None => {
+                self.ledger.verdict(&n.thread, "nudged", &n.draft)?;
+                self.ledger.verdict(&n.thread, "sent_in_t3", thread_id)?;
+            }
+            Some(e) => {
+                self.spoke_in_t3.remove(&n.thread);
+                self.ledger.verdict(&n.thread, "unsent", &e)?;
+            }
+        }
+        Ok(())
     }
 
     /// The agent stopped to ask you something. Mimetic doesn't answer for you: the question
@@ -1470,10 +1493,17 @@ fn after(a: &str, b: &str) -> bool {
     }
 }
 
-/// How a to-do is named on its line in a nudge (what `ask_lines` reads back).
-fn ask_line(t: &crate::ledger::Todo) -> String {
-    let name = lower_first(t.plain.as_deref().unwrap_or(&t.text));
-    name.lines().next().unwrap_or("").trim().to_string()
+/// How a to-do is named on its line in a nudge (what `ask_lines` reads back). The judge may give a to-do plainer words after it was asked; either name counts.
+fn ask_names(t: &crate::ledger::Todo) -> Vec<String> {
+    let line = |s: &str| {
+        let name = lower_first(s);
+        name.lines().next().unwrap_or("").trim().to_string()
+    };
+    let mut out = vec![line(&t.text)];
+    if let Some(p) = &t.plain {
+        out.push(line(p));
+    }
+    out
 }
 
 /// The asks a nudge names, one per to-do, without your words or what Mimetic saw.

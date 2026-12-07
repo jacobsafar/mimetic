@@ -2060,6 +2060,21 @@ fn each_ask_is_said_once_even_after_you_speak() {
     assert_eq!(n.remaining, vec!["rename the settings tab"]);
     assert!(!n.draft.contains("scroll jump"), "{}", n.draft);
     assert!(e.on_stop("t").unwrap().is_none());
+    // the judge giving an asked to-do plainer words later doesn't make it new
+    let scroll = e
+        .ledger
+        .todos("t")
+        .unwrap()
+        .into_iter()
+        .find(|t| t.text == "fix the scroll jump")
+        .unwrap();
+    e.ledger
+        .set_plain(scroll.id, "fix the scroll jump in the sidebar")
+        .unwrap();
+    let r = e.ledger.add_prompt("t", "thanks", &at(3)).unwrap().unwrap();
+    let later = (chrono::Utc::now() + chrono::Duration::seconds(2)).to_rfc3339();
+    e.ledger.set_prompt_at(r, &later).unwrap();
+    assert!(e.on_stop("t").unwrap().is_none());
 }
 
 #[tokio::test]
@@ -2114,6 +2129,10 @@ async fn while_you_are_in_the_chat_the_nudge_is_held_and_goes_once_you_step_away
     assert!(due[0].send);
     assert!(due[0].draft.contains("cache"));
     assert!(e.due_held().unwrap().is_empty());
+    // T3 refused it: it isn't counted as said, so the next stop asks
+    e.sent_held(&due[0], "t3-here", Some("t3 exited 1".into()))
+        .unwrap();
+    assert!(e.on_stop_sending("here", true).unwrap().is_some());
 }
 
 #[tokio::test]
