@@ -70,30 +70,88 @@ const YOUR_TURN: &[&str] = &[
     "in your terminal",
     "then tell me",
     "and tell me",
-    "let me know when",
     "tell me when",
     "once you've",
     "once you have",
     "when you're ready",
 ];
 
+/// Words that turn a hand-over around ("nothing is waiting on you").
+const NOT: &[&str] = &["nothing", "no ", "not ", "n't ", "never ", "none"];
+
+/// An offer to carry on with what's already asked: that gets the nudge, not a wait.
+const CARRY_ON: &[&str] = &[
+    "continue",
+    "carry on",
+    "keep going",
+    "proceed",
+    "the rest",
+    "remaining",
+    "finish",
+];
+
 /// The line where the agent hands the next step to you, if its last message ends that way
-/// ("Two things are still waiting on you", "run this in your terminal, then tell me").
+/// ("Two things are still waiting on you", "run this in your terminal, then tell me"). It must
+/// be near the end, or followed only by a list (what it needs). Quoted and code text don't
+/// count: that's the agent describing words, not saying them.
 pub fn waiting_on_you(reply: &str) -> Option<String> {
+    let mut fenced = false;
     let lines: Vec<&str> = reply
         .lines()
         .map(str::trim)
-        .filter(|l| !l.is_empty())
+        .filter(|l| {
+            if l.starts_with("```") {
+                fenced = !fenced;
+                return false;
+            }
+            !fenced && !l.is_empty()
+        })
         .collect();
     let tail = lines.len().saturating_sub(12);
-    lines[tail..]
-        .iter()
-        .rev()
-        .find(|l| {
-            let low = l.to_lowercase().replace('\u{2019}', "'");
-            YOUR_TURN.iter().any(|c| low.contains(c))
-        })
-        .map(|l| crate::model::clip(&clean(l), 200))
+    (tail..lines.len()).rev().find_map(|i| {
+        let near = i + 6 >= lines.len() || lines[i + 1..].iter().all(|l| is_option(l));
+        if !near {
+            return None;
+        }
+        let low = unquoted(&lines[i].to_lowercase().replace('\u{2019}', "'"));
+        let (at, cue) = YOUR_TURN
+            .iter()
+            .filter_map(|c| low.find(c).map(|i| (i, *c)))
+            .min()?;
+        let before = &low[..at];
+        let lead: String = before
+            .chars()
+            .rev()
+            .take(30)
+            .collect::<Vec<_>>()
+            .into_iter()
+            .rev()
+            .collect();
+        // "tell me when you want me to continue" is an offer to carry on; "run this, then tell
+        // me, and I'll do the rest" still needs you first
+        let soft = matches!(cue, "tell me when" | "when you're ready");
+        if NOT.iter().any(|n| lead.contains(n))
+            || (soft && CARRY_ON.iter().any(|c| low.contains(c)))
+        {
+            return None;
+        }
+        Some(crate::model::clip(&clean(lines[i]), 200))
+    })
+}
+
+/// A line without what's in backticks or double quotes.
+fn unquoted(l: &str) -> String {
+    let mut out = String::new();
+    let mut inside: Option<char> = None;
+    for c in l.chars() {
+        match inside {
+            Some(q) if c == q || (q == '\u{201c}' && c == '\u{201d}') => inside = None,
+            Some(_) => {}
+            None if matches!(c, '`' | '"' | '\u{201c}') => inside = Some(c),
+            None => out.push(c),
+        }
+    }
+    out
 }
 
 /// The question the agent stopped on, if its last message ends by asking you one.
@@ -347,6 +405,19 @@ mod tests {
             assert!(waiting_on_you(msg).is_some(), "{msg}");
         }
         assert!(waiting_on_you("Done. The build passes and the toast stays open.").is_none());
+        for msg in [
+            "All done, tests pass. Nothing is waiting on you.",
+            "Shipped. There's nothing I need from you.",
+            // an offer to carry on gets the nudge, like the question
+            "Finished the first two. Tell me when you want me to continue with the rest.",
+            // describing the words, not saying them
+            "- added a check for `needs your go` and \"in your terminal\"",
+            // a hand-over early on, then a long report
+            "Run this in your terminal first.\n1\n2\n3\n4\n5\n6\n7\nAll green now.",
+            "```\nrun it in your terminal\n```\nDone.",
+        ] {
+            assert!(waiting_on_you(msg).is_none(), "{msg}");
+        }
         assert!(
             waiting_on_you("I'm waiting on CI for the second shard; I'll merge once it's green.")
                 .is_none()

@@ -2633,7 +2633,8 @@ async fn a_delegated_task_whose_report_is_on_its_way_still_counts_as_working() {
         .unwrap();
     // finished, but T3 hasn't handed its report to the chat yet
     assert!(e.helpers_busy("ask"));
-    let report = serde_json::json!({"type":"user","timestamp":(now + chrono::Duration::seconds(40)).to_rfc3339(),"message":{"role":"user","content":"Delegated task node:delegated-task:r1 (Review) in child thread thread:delegated-task:r1 [completed]:\nApprove."}});
+    // it came while the parent was busy: queued as an attachment, not a user line
+    let report = serde_json::json!({"type":"attachment","timestamp":(now + chrono::Duration::seconds(40)).to_rfc3339(),"attachment":{"type":"queued_command","prompt":"Delegated task node:delegated-task:r1 (Review) in child thread thread:delegated-task:r1 [completed]:\nApprove."}});
     let mut parent = std::fs::read_to_string(&path).unwrap();
     parent.push_str(&format!("{report}\n"));
     std::fs::write(&path, parent).unwrap();
