@@ -211,7 +211,13 @@ pub async fn ask(a: &Account, prompt: &str) -> Result<String> {
         .spawn()
         .with_context(|| format!("couldn't start {}", bin.display()))?;
     let mut stdin = child.stdin.take().context("no stdin")?;
-    stdin.write_all(prompt.as_bytes()).await?;
+    // a long question fills the pipe; one the CLI never reads would wait forever
+    tokio::time::timeout(
+        std::time::Duration::from_secs(60),
+        stdin.write_all(prompt.as_bytes()),
+    )
+    .await
+    .context("the judge didn't read the question")??;
     drop(stdin);
     let out = tokio::time::timeout(
         std::time::Duration::from_secs(180),

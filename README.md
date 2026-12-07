@@ -64,7 +64,10 @@ and Codex so it hears the moment an agent stops.
   under it.
 - **Done means the work is there.** A to-do is done when the agent's own work shows it: the change
   that does it, the build, test, install or PR when that's what you asked for, or the reply that
-  gives you the ideas or answer you asked for. An agent saying "done" only makes it *claimed*.
+  gives you the ideas or answer you asked for. An agent saying "done" only makes it *claimed*. When the judge saw no proof for a claim, it looks once more where
+  the proof often is: the tool runs that led up to the claim (even ones too far back to show
+  before) and the end of each helper's transcript the chat heard from, so work a sub-agent or a
+  delegated T3 task did can settle it.
   The judge also sees what the agent did right after each older ask, so work finished early in a
   long chat still counts. With the judge on, Claude or
   Codex checks a watched chat when its agent stops, and only when there's open work and something

@@ -205,7 +205,7 @@ function todoHTML(t,x){
   const k=t.id+":"+x.id,done=x.status==="done";
   const label=done?"proof ▾":x.status==="claimed"?"claimed ▾":"details ▾";
   const you=x.evidence.length&&x.evidence[x.evidence.length-1].note.startsWith("you: ");
-  const ev=x.evidence.filter(e=>!e.note.startsWith("you: ")).map(e=>`<div><b>${e.note.startsWith("claimed:")?"Agent said":"Proof"}</b><span>${esc(e.note.replace(/^claimed:\s*/,""))} <span style="color:#6b737c">· ${esc(fname(e.at.path))}, line ${e.at.line}</span></span></div>`).join("");
+  const ev=x.evidence.filter(e=>!e.note.startsWith("you: ")).map(e=>`<div><b>${e.note.startsWith("claimed:")?"Agent said":"Proof"}</b><span>${esc(e.note.replace(/^(claimed|proof):\s*/,""))} <span style="color:#6b737c">· ${esc(fname(e.at.path))}, line ${e.at.line}</span></span></div>`).join("");
   const why=you?(done?"You marked this done.":"You marked this not done. Mimetic leaves it open until you change it.")
     :done?"Checked off because Mimetic saw proof."
     :"Not done yet. Mimetic checks this off only when it sees the work itself (the change, or the run you asked for), never just because the agent says so.";

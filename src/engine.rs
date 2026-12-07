@@ -44,6 +44,8 @@ pub struct Engine {
     replies: HashMap<(String, u64), Vec<Seen>>,
     /// the older lines the judge was last shown per thread, so it can cite them
     shown: HashMap<String, Vec<Seen>>,
+    /// a proof pass waiting on the judge, per thread: the claims it asks about and the lines shown
+    proving: HashMap<String, Proving>,
     /// the last line the judge saw per thread; it's asked again only about what came after
     pub reviewed: HashMap<String, u64>,
 }
@@ -53,6 +55,62 @@ const REVIEW_CONTEXT: usize = 20;
 
 /// How much of what the agent did after an older message of yours the judge gets to see.
 const REPLY_CAP: usize = 12;
+/// The proof pass: at most this many claims per question, this many tool lines from the stretch
+/// that led up to each claim, and from the end of each helper's transcript (at most
+/// `PROOF_HELPERS` per claim, each shown once per question).
+const PROOF_TODOS: usize = 4;
+/// How proof the proof pass found is noted, so a later review that can't see it keeps it.
+pub const PROOF_MARK: &str = "proof: ";
+
+/// A note the proof pass wrote ("proof: claude: …"), not tool output that happens to start so.
+fn is_proof_note(note: &str) -> bool {
+    note.strip_prefix(PROOF_MARK)
+        .is_some_and(|r| r.starts_with("claude: ") || r.starts_with("codex: "))
+}
+const PROOF_LINES: usize = 30;
+const PROOF_HELPER_LINES: usize = 20;
+const PROOF_HELPERS: usize = 3;
+
+/// A tool call or result the proof pass shows the judge.
+#[derive(Debug, Clone)]
+struct ProofLine {
+    path: String,
+    line: u64,
+    result: bool,
+    failed: bool,
+    text: String,
+}
+
+/// One claim the proof pass asks about.
+#[derive(Debug, Clone)]
+struct ProofClaim {
+    id: i64,
+    /// the to-do and the claim it's checked for, so a new claim is checked anew
+    key: String,
+    text: String,
+    said: String,
+    path: String,
+    /// the lines after `from`, up to the claim at `line`, led up to it
+    from: u64,
+    line: u64,
+}
+
+/// What a proof pass needs from the ledger, gathered under the engine's lock; the transcripts
+/// are read without it (`build_proof`).
+#[derive(Debug, Clone)]
+pub struct ProofJob {
+    claims: Vec<ProofClaim>,
+    /// each helper of the thread: the id the chat would mention it by, and its transcript
+    helpers: Vec<(String, String)>,
+}
+
+/// One proof question in flight: per claim, its to-do, its key, and the proof lines (numbered
+/// P1.. across the question) shown under it; a cite outside them doesn't count.
+#[derive(Debug, Default)]
+pub struct Proving {
+    todos: Vec<(i64, String, Vec<std::ops::Range<usize>>)>,
+    lines: Vec<ProofLine>,
+}
 
 pub const SEEN_CAP: usize = 300;
 
@@ -115,6 +173,163 @@ fn around(msg: &str, todo: &str) -> String {
 }
 
 /// One line of what happened, as the judge reads it.
+/// Read what led up to each claim in a proof job and write the question. Returns the question
+/// (None when no claim had anything that led up to it), its plan, and every claim's key.
+pub fn build_proof(job: &ProofJob) -> (Option<String>, Proving, Vec<String>) {
+    let mut plan = Proving::default();
+    let mut p = String::from(PROOF_PROMPT);
+    // each helper's lines are shown once per question; later claims point back at them
+    let mut helper_lines: HashMap<String, std::ops::Range<usize>> = HashMap::new();
+    let mut any = false;
+    for (i, c) in job.claims.iter().enumerate() {
+        let events = events_in(&c.path, c.from, c.line);
+        p.push_str(&format!(
+            "\nTO-DO {}: {}\nThe agent said (L{}): {}\nWhat led up to it:\n",
+            i + 1,
+            c.text,
+            c.line,
+            c.said
+        ));
+        let mut shown = Vec::new();
+        let start = plan.lines.len();
+        for l in tool_lines(&events, PROOF_LINES) {
+            push_line(&mut p, &mut plan, l);
+        }
+        shown.push(start..plan.lines.len());
+        // helpers this stretch heard from (a sub-agent's result, a delegated task's report),
+        // the most recently heard first
+        let heard: Vec<(usize, String)> = events
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(
+                    e.kind,
+                    EventKind::Relayed { .. } | EventKind::ToolResult { .. }
+                )
+            })
+            .map(|(k, e)| (k, e.text()))
+            .collect();
+        let mut by_mention: Vec<(usize, &(String, String))> = job
+            .helpers
+            .iter()
+            .filter(|(_, path)| *path != c.path)
+            .filter_map(|h| {
+                let last = heard.iter().rev().find(|(_, t)| t.contains(&h.0))?.0;
+                Some((last, h))
+            })
+            .collect();
+        by_mention.sort_by_key(|a| std::cmp::Reverse(a.0));
+        for (_, (_, path)) in by_mention.into_iter().take(PROOF_HELPERS) {
+            if let Some(r) = helper_lines.get(path) {
+                if r.is_empty() {
+                    continue;
+                }
+                p.push_str(&format!(
+                    "(the helper lines P{}-P{} above, from {})\n",
+                    r.start + 1,
+                    r.end,
+                    file_name(path)
+                ));
+                shown.push(r.clone());
+                continue;
+            }
+            let start = plan.lines.len();
+            for l in tool_lines(&events_in(path, 0, u64::MAX), PROOF_HELPER_LINES) {
+                push_line(&mut p, &mut plan, l);
+            }
+            let r = start..plan.lines.len();
+            helper_lines.insert(path.clone(), r.clone());
+            shown.push(r);
+        }
+        if shown.iter().all(|r| r.is_empty()) {
+            p.push_str("(no tool calls or results)\n");
+        } else {
+            any = true;
+        }
+        plan.todos.push((c.id, c.key.clone(), shown));
+    }
+    let keys = job.claims.iter().map(|c| c.key.clone()).collect();
+    (any.then_some(p), plan, keys)
+}
+
+fn push_line(p: &mut String, plan: &mut Proving, l: ProofLine) {
+    p.push_str(&format!(
+        "P{} {} [{} L{}]: {}\n",
+        plan.lines.len() + 1,
+        if !l.result {
+            "ran"
+        } else if l.failed {
+            "failed"
+        } else {
+            "result"
+        },
+        file_name(&l.path),
+        l.line,
+        l.text
+    ));
+    plan.lines.push(l);
+}
+
+/// The events on lines `from` < line <= `to` of a transcript.
+fn events_in(path: &str, from: u64, to: u64) -> Vec<Event> {
+    let Some(harness) = transcript::detect(path) else {
+        return vec![];
+    };
+    let Ok(f) = std::fs::File::open(path) else {
+        return vec![];
+    };
+    let mut out = Vec::new();
+    let mut r = std::io::BufReader::new(f);
+    let mut buf = Vec::new();
+    let mut n = 0u64;
+    while n < to {
+        buf.clear();
+        match std::io::BufRead::read_until(&mut r, b'\n', &mut buf) {
+            Ok(0) | Err(_) => break,
+            Ok(_) => n += 1,
+        }
+        if n <= from {
+            continue;
+        }
+        out.extend(transcript::parse(
+            harness,
+            path,
+            &String::from_utf8_lossy(&buf),
+            n,
+        ));
+    }
+    out
+}
+
+/// The last `n` tool calls and results among `events`, as the proof pass shows them.
+fn tool_lines(events: &[Event], n: usize) -> Vec<ProofLine> {
+    let all: Vec<ProofLine> = events
+        .iter()
+        .filter_map(|e| {
+            let (result, failed) = match &e.kind {
+                EventKind::ToolCall { .. } => (false, false),
+                EventKind::ToolResult { is_error, .. } => (true, *is_error),
+                _ => return None,
+            };
+            Some(ProofLine {
+                path: e.at.path.clone(),
+                line: e.at.line,
+                result,
+                failed,
+                text: crate::model::clip(&e.text().replace('\n', " "), 260),
+            })
+        })
+        .collect();
+    all[all.len().saturating_sub(n)..].to_vec()
+}
+
+fn file_name(path: &str) -> String {
+    std::path::Path::new(path)
+        .file_name()
+        .map(|f| f.to_string_lossy().to_string())
+        .unwrap_or_else(|| path.to_string())
+}
+
 fn say(s: &Seen) -> Option<String> {
     let what = match s.kind {
         "user_prompt" => "user said",
@@ -221,6 +436,7 @@ impl Engine {
             state_cache: HashMap::new(),
             t3_gen: 0,
             shown: HashMap::new(),
+            proving: HashMap::new(),
             reviewed: HashMap::new(),
         }
     }
@@ -872,6 +1088,7 @@ impl Engine {
         for (id, path, line, _) in older {
             after.insert(*id, self.reply_after(path, *line));
         }
+        let here = self.ledger.transcript(thread)?;
         let seen = &self.seen[thread];
         let mut p = String::from(REVIEW_PROMPT);
         p.push_str("\nTO-DOS\n");
@@ -882,9 +1099,14 @@ impl Engine {
                 t.evidence
                     .last()
                     .map(|e| {
+                        // proof in a helper's transcript isn't a line of this chat
+                        let place = if here.as_deref().is_some_and(|h| h != e.at.path) {
+                            format!("{} L{}", file_name(&e.at.path), e.at.line)
+                        } else {
+                            format!("L{}", e.at.line)
+                        };
                         format!(
-                            " (guessed from L{}: {})",
-                            e.at.line,
+                            " (guessed from {place}: {})",
                             crate::model::clip(&e.note, 100)
                         )
                     })
@@ -937,6 +1159,186 @@ impl Engine {
         }
         self.shown.insert(thread.to_string(), shown);
         Ok(Some((p, todos.iter().map(|t| t.id).collect())))
+    }
+
+    /// The proof pass. A to-do the agent said is done stays "claimed" when the judge saw no
+    /// result for it, but the proof is often just out of view: tool runs before the lines the
+    /// judge was shown, or work a helper did in its own transcript. This asks about each claim
+    /// once, showing the tool calls and results that led up to it (from the to-do's message to
+    /// the claim, plus the end of each helper's transcript the chat heard from). None when no
+    /// claim is left to check, or a pass for this thread is already under way.
+    pub fn proof_job(&mut self, thread: &str) -> Result<Option<ProofJob>> {
+        if self.proving.contains_key(thread) {
+            return Ok(None);
+        }
+        let checked: HashSet<String> = self
+            .ledger
+            .verdicts(thread)?
+            .into_iter()
+            .filter(|v| v.kind == "proof_checked")
+            .map(|v| v.detail)
+            .collect();
+        let asked = self.ledger.asked_at(thread)?;
+        let claims: Vec<ProofClaim> = self
+            .ledger
+            .todos(thread)?
+            .into_iter()
+            .filter(|t| t.status == "claimed" && !t.by_you())
+            .filter_map(|t| {
+                let e = t.evidence.last()?;
+                let at = e.at.clone();
+                let key = format!("{}:{}:{}", t.id, at.path, at.line);
+                if checked.contains(&key) || at.line == 0 {
+                    return None;
+                }
+                // from the to-do's own message when the claim is in that transcript; a
+                // helper's transcript from its start
+                let from = asked
+                    .iter()
+                    .find(|a| a.0 == t.id && a.1 == at.path && a.2 < at.line)
+                    .map(|a| a.2)
+                    .unwrap_or(0);
+                Some(ProofClaim {
+                    id: t.id,
+                    key,
+                    text: t.plain.clone().unwrap_or(t.text.clone()),
+                    said: crate::model::clip(e.note.trim_start_matches("claimed: "), 240)
+                        .replace('\n', " "),
+                    path: at.path,
+                    from,
+                    line: at.line,
+                })
+            })
+            .take(PROOF_TODOS)
+            .collect();
+        if claims.is_empty() {
+            return Ok(None);
+        }
+        let mut helpers = Vec::new();
+        for c in self.children(thread) {
+            let token = match self.t3.get(&c) {
+                Some(t3) => t3.thread_id.clone(),
+                None => match c.rsplit_once("/agent-") {
+                    Some((_, a)) => a.to_string(),
+                    None => continue,
+                },
+            };
+            if token.len() < 6 {
+                continue;
+            }
+            if let Some(path) = self.ledger.transcript(&c)? {
+                helpers.push((token, path));
+            }
+        }
+        // in flight from here: another review won't start a second pass for this thread
+        self.proving.insert(thread.to_string(), Proving::default());
+        Ok(Some(ProofJob { claims, helpers }))
+    }
+
+    /// The proof question built (`build_proof`): kept to apply the answer to, or, when nothing
+    /// led up to any claim, those claims are settled as claims without asking. Returns the
+    /// question to ask, if any.
+    pub fn start_proof(
+        &mut self,
+        thread: &str,
+        built: (Option<String>, Proving, Vec<String>),
+    ) -> Result<Option<String>> {
+        let (prompt, plan, keys) = built;
+        let Some(prompt) = prompt else {
+            self.proving.remove(thread);
+            for key in &keys {
+                self.ledger.verdict(thread, "proof_checked", key)?;
+            }
+            return Ok(None);
+        };
+        self.proving.insert(thread.to_string(), plan);
+        Ok(Some(prompt))
+    }
+
+    /// `proof_job`, `build_proof` and `start_proof` in one go, holding the engine (for tests and
+    /// tools; the daemon reads the transcripts without holding it).
+    pub fn proof_prompt(&mut self, thread: &str) -> Result<Option<String>> {
+        let Some(job) = self.proof_job(thread)? else {
+            return Ok(None);
+        };
+        let built = build_proof(&job);
+        self.start_proof(thread, built)
+    }
+
+    /// Apply the judge's answer to the proof pass. A claim backed by a result shown under it,
+    /// that didn't fail, is done, with that result as its proof. Every claim asked about is
+    /// checked, so it isn't asked again until the agent claims it anew. Returns how many to-dos
+    /// changed.
+    pub fn apply_proof(&mut self, thread: &str, answer: &str, judge: &str) -> Result<usize> {
+        let Some(plan) = self.proving.remove(thread) else {
+            return Ok(0);
+        };
+        let items = crate::judge_cli::json_array(answer);
+        let todos = self.ledger.todos(thread)?;
+        let mut changed = 0;
+        for it in items.iter().flatten() {
+            let Some(n) = it.get("id").and_then(Value::as_u64).filter(|n| *n >= 1) else {
+                continue;
+            };
+            let Some((id, key, shown)) = plan.todos.get(n as usize - 1) else {
+                continue;
+            };
+            if it.get("status").and_then(Value::as_str) != Some("done") {
+                continue;
+            }
+            // a proof line shown under this to-do, a result, and not a failed one
+            let Some(l) = it
+                .get("proof")
+                .and_then(|v| {
+                    v.as_u64()
+                        .or_else(|| v.as_str()?.trim_start_matches(['P', 'p']).parse().ok())
+                })
+                .and_then(|k| (k as usize).checked_sub(1))
+                .filter(|k| shown.iter().any(|r| r.contains(k)))
+                .and_then(|k| plan.lines.get(k))
+                .filter(|l| l.result && !l.failed)
+            else {
+                continue;
+            };
+            // still the claim it was asked about (not marked by you, nor claimed anew since)
+            if !todos.iter().any(|t| {
+                t.id == *id
+                    && t.status == "claimed"
+                    && !t.by_you()
+                    && t.evidence
+                        .last()
+                        .is_some_and(|e| format!("{}:{}:{}", t.id, e.at.path, e.at.line) == *key)
+            }) {
+                continue;
+            }
+            let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
+            let ev = vec![Evidence {
+                note: format!(
+                    "{PROOF_MARK}{judge}: {why} ({} L{}: {})",
+                    file_name(&l.path),
+                    l.line,
+                    crate::model::clip(&l.text, 120)
+                ),
+                at: Pointer {
+                    path: l.path.clone(),
+                    line: l.line,
+                },
+            }];
+            self.ledger.set_todo(*id, "done", &ev)?;
+            changed += 1;
+        }
+        // asked once; an answer that wasn't JSON leaves them for the next look
+        if items.is_some() {
+            for (_, key, _) in &plan.todos {
+                self.ledger.verdict(thread, "proof_checked", key)?;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// The judge couldn't answer the proof question: ask again on the next look.
+    pub fn proof_failed(&mut self, thread: &str) {
+        self.proving.remove(thread);
     }
 
     /// What the agent did right after the message of yours at `line`, up to your next message.
@@ -1064,6 +1466,17 @@ impl Engine {
             let line = it.get("line").and_then(Value::as_u64);
             let cited = line.and_then(|l| lines.get(&l));
             let said = it.get("status").and_then(Value::as_str).unwrap_or("");
+            // proof the proof pass found (in a helper's transcript, or a run long before) stands,
+            // even if it found it while this question was out; only a failed run, or a line
+            // saying it didn't happen, cited against it undoes it
+            if t.status == "done"
+                && t.evidence.last().is_some_and(|e| is_proof_note(&e.note))
+                && said != "not_a_todo"
+                && !(said == "open" && cited.is_some())
+                && !cited.is_some_and(|s| s.kind == "tool_result" && s.verdict == "failed")
+            {
+                continue;
+            }
             let answered = said == "answered";
             let status = match said {
                 "not_a_todo" => "dropped",
@@ -1092,9 +1505,9 @@ impl Engine {
                 "open"
                     if cited.is_none()
                         && t.status == "done"
-                        && t.evidence
-                            .iter()
-                            .any(|e| e.at.line > 0 && !lines.contains_key(&e.at.line)) =>
+                        && t.evidence.iter().any(|e| {
+                            e.at.line > 0 && (e.at.path != path || !lines.contains_key(&e.at.line))
+                        }) =>
                 {
                     "done"
                 }
@@ -1725,12 +2138,18 @@ When an item on the current list is a deliverable, copy its text exactly. Otherw
 Answer with only a JSON array of strings: [\"Draw the iron hook\", \"Add a materials array to each build\"]
 ";
 
+const PROOF_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
+For each to-do below, the agent said it was done, but no result proving it was seen. Below each one are the tool calls and results that led up to that claim (P<n> = a line you can cite; [file L<line>] = where it is). \
+Answer done only if a result line shows this exact to-do happened: the change that does it (a file written or edited for exactly this, with nothing later saying it broke), or a successful run when the to-do is to run, build, test or install something. Cite that result's P number. A result that only says similar words, a failed run, or a line that isn't a result is not proof: answer claimed.
+Answer with only a JSON array, one object per to-do: [{\"id\": 1, \"status\": \"done\", \"proof\": 7, \"why\": \"under 12 words\"}, {\"id\": 2, \"status\": \"claimed\", \"why\": \"under 12 words\"}]
+";
+
 const REVIEW_PROMPT: &str = "You check an AI coding agent's work for the person who asked for it. \
 Below are the person's to-dos from one chat, what the agent did right after older to-dos were asked, then what happened lately (L<line> = line in the transcript). \
 Current statuses were guessed by matching words and are often wrong. Decide each to-do again:
 Your job is whether what the person asked for got done, not whether it shipped: never expect a PR, merge, deploy or cleanup the to-do doesn't ask for.
 - done: a result below shows this exact to-do happened: the change that does it (a file written or edited for exactly this, with nothing later saying it broke), or a successful run when the to-do is to run, build, test or install something (or a PR or deploy, only when it asks for one). Cite that result's line.
-- answered: the to-do asks for something the agent hands over in its reply (ideas, names, options, an answer, an explanation, a plan), and an agent line below gives it. Cite that line. A reply that only says the work is done is claimed, not answered.
+- answered: the to-do asks for something the agent hands over in its reply (ideas, names, options, an answer, an explanation, a plan, or a message or draft written for the person to send or paste), and an agent line below gives it. Cite that line. A reply that only says the work is done is claimed, not answered.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
 - open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done in lines not shown: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
