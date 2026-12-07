@@ -12,6 +12,8 @@ pub struct State {
     pub stats: crate::engine::Stats,
     pub held: usize,
     pub threads: Vec<ThreadView>,
+    /// kinds of transcript line Mimetic doesn't know yet (a harness changed its format)
+    pub shapes: Vec<crate::ledger::ShapeRow>,
 }
 
 #[derive(Serialize)]
@@ -108,6 +110,17 @@ pub fn state(e: &Engine, days: i64, all: bool) -> anyhow::Result<State> {
         stats: e.stats.clone(),
         held: e.attention.len(),
         threads,
+        // what the current rules still don't know, seen in the last 30 days
+        shapes: e
+            .ledger
+            .shapes()?
+            .into_iter()
+            .filter(|s| {
+                !crate::transcript::known_now(&s.key)
+                    && DateTime::parse_from_rfc3339(&s.last_at)
+                        .is_ok_and(|l| (now - l.with_timezone(&Utc)).num_days() <= 30)
+            })
+            .collect(),
     })
 }
 

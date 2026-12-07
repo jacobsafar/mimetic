@@ -140,7 +140,10 @@ impl Ledger {
              -- the dashboard and the drops ask for each thread's to-dos every couple of seconds
              CREATE INDEX IF NOT EXISTS todos_thread ON todos(thread_id, id);
              CREATE INDEX IF NOT EXISTS prompts_thread ON prompts(thread_id, id);
-             CREATE INDEX IF NOT EXISTS verdicts_thread ON verdicts(thread_id, id);",
+             CREATE INDEX IF NOT EXISTS verdicts_thread ON verdicts(thread_id, id);
+             -- kinds of transcript line Mimetic doesn't know (a harness changed its format)
+             CREATE TABLE IF NOT EXISTS shapes(key TEXT PRIMARY KEY, count INTEGER NOT NULL,
+               first_path TEXT NOT NULL, first_line INTEGER NOT NULL, first_at TEXT NOT NULL, last_at TEXT NOT NULL);",
         )?;
         // added after the first spike; ignore "duplicate column" on databases that have them
         for col in ["title TEXT", "origin TEXT NOT NULL DEFAULT 'you'"] {
@@ -267,8 +270,15 @@ impl Ledger {
     /// came from a model, whose picks a heuristic shouldn't second-guess.
     pub fn recheck(&self, reextract: bool) -> Result<(usize, usize)> {
         let v: i64 = self.db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if v >= 8 {
+        if v >= 9 {
             return Ok((0, 0));
+        }
+        // 8: harness notes found by the shape scan (another session's event, a slash command's
+        // instructions) stopped being yours
+        if v == 8 {
+            let d = self.drop_new_notes()?;
+            self.db.execute_batch("PRAGMA user_version=9")?;
+            return Ok((d, 0));
         }
         // 4 to 7: since then other agents speaking in a chat you started (7) stopped being asks,
         // rules to keep, deferring to the agent and helpers' reports (6) too, and harness notes in
@@ -279,7 +289,8 @@ impl Ledger {
                 d += self.drop_rules(reextract)? + self.drop_not_yours()?;
             }
             d += self.drop_relayed_in_yours()?;
-            self.db.execute_batch("PRAGMA user_version=8")?;
+            d += self.drop_new_notes()?;
+            self.db.execute_batch("PRAGMA user_version=9")?;
             return Ok((d, 0));
         }
         let rows: Vec<(i64, Option<String>, String, String, String)> = {
@@ -354,8 +365,50 @@ impl Ledger {
         dropped += self.drop_rules(reextract)?;
         dropped += self.drop_not_yours()?;
         dropped += self.drop_relayed_in_yours()?;
-        self.db.execute_batch("PRAGMA user_version=8")?;
+        dropped += self.drop_new_notes()?;
+        self.db.execute_batch("PRAGMA user_version=9")?;
         Ok((dropped, reopened))
+    }
+
+    /// Messages saved as yours that today's rules read as a harness note (they open with a tag a
+    /// rule now knows): forgotten, with their to-dos unless you marked one yourself. Returns how
+    /// many to-dos went.
+    fn drop_new_notes(&self) -> Result<usize> {
+        let rows: Vec<(i64, String)> = {
+            let mut st = self.db.prepare(
+                // only chats you started: a brief another agent wrote is saved without its
+                // relay label, and read alone could look like a note
+                "SELECT p.id, p.text FROM prompts p JOIN threads t ON t.id=p.thread_id
+                     WHERE t.origin='you' AND ltrim(p.text) LIKE '<%'",
+            )?;
+            st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<Result<_, _>>()?
+        };
+        let mut dropped = 0;
+        let tx = self.db.unchecked_transaction()?;
+        for (pid, text) in rows {
+            if crate::transcript::user_kind(&text).is_some() {
+                continue;
+            }
+            let todos: Vec<(i64, String)> = {
+                let mut st =
+                    tx.prepare_cached("SELECT id, evidence FROM todos WHERE prompt_id=?1")?;
+                st.query_map([pid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<_, _>>()?
+            };
+            // one you marked yourself keeps its message
+            let marked = todos.iter().any(|(_, ev)| {
+                serde_json::from_str::<Vec<Evidence>>(ev)
+                    .is_ok_and(|e| e.iter().any(|e| e.note.starts_with(YOU)))
+            });
+            if marked {
+                continue;
+            }
+            dropped += tx.execute("DELETE FROM todos WHERE prompt_id=?1", [pid])?;
+            tx.execute("DELETE FROM prompts WHERE id=?1", [pid])?;
+        }
+        tx.commit()?;
+        Ok(dropped)
     }
 
     /// Version 8: in a chat you started, what another agent said in your seat (a delegated task
@@ -706,6 +759,43 @@ impl Ledger {
         Ok(())
     }
 
+    /// Count `count` lines of a transcript line shape Mimetic doesn't know. True the first time
+    /// it's seen.
+    pub fn note_shape(&self, key: &str, path: &str, line: u64, count: u64) -> Result<bool> {
+        let now = chrono::Utc::now().to_rfc3339();
+        let n = self.db.execute(
+            "UPDATE shapes SET count=count+?3, last_at=?2 WHERE key=?1",
+            rusqlite::params![key, now, count as i64],
+        )?;
+        if n > 0 {
+            return Ok(false);
+        }
+        self.db.execute(
+            "INSERT INTO shapes(key, count, first_path, first_line, first_at, last_at) VALUES(?1, ?5, ?2, ?3, ?4, ?4)",
+            rusqlite::params![key, path, line as i64, now, count as i64],
+        )?;
+        Ok(true)
+    }
+
+    /// The shapes Mimetic doesn't know, most seen first.
+    pub fn shapes(&self) -> Result<Vec<ShapeRow>> {
+        let mut st = self.db.prepare_cached(
+            "SELECT key, count, first_path, first_line, first_at, last_at FROM shapes ORDER BY count DESC, key",
+        )?;
+        st.query_map([], |r| {
+            Ok(ShapeRow {
+                key: r.get(0)?,
+                count: r.get::<_, i64>(1)? as u64,
+                first_path: r.get(2)?,
+                first_line: r.get::<_, i64>(3)? as u64,
+                first_at: r.get(4)?,
+                last_at: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(Into::into)
+    }
+
     pub fn set_offset(&self, path: &str, bytes: u64, lines: u64) -> Result<()> {
         self.db.execute(
             "INSERT INTO offsets(path, bytes, lines) VALUES(?1,?2,?3) ON CONFLICT(path) DO UPDATE SET bytes=?2, lines=?3",
@@ -976,4 +1066,15 @@ fn real_path(p: &str) -> Option<String> {
     std::fs::canonicalize(p)
         .ok()
         .map(|r| r.to_string_lossy().to_string())
+}
+
+/// A kind of transcript line Mimetic doesn't know, how often it came, and where it first did.
+#[derive(Debug, Clone, serde::Serialize, PartialEq, Eq)]
+pub struct ShapeRow {
+    pub key: String,
+    pub count: u64,
+    pub first_path: String,
+    pub first_line: u64,
+    pub first_at: String,
+    pub last_at: String,
 }

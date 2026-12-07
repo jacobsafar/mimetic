@@ -2796,3 +2796,203 @@ async fn a_queued_message_doesnt_cut_off_the_proof_for_the_ask_before_it() {
         "the work after the first ask was cut off at the queued message:\n{prompt}"
     );
 }
+
+#[tokio::test]
+async fn transcript_lines_mimetic_doesnt_know_are_noted_once_and_counted() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("shapes.jsonl");
+    let mk = |v: serde_json::Value| v.to_string() + "\n";
+    let lines = [
+        // known, read or bookkeeping: nothing noted
+        mk(
+            serde_json::json!({"type":"user","sessionId":"shapes","timestamp":"2026-12-07T10:00:00Z","message":{"role":"user","content":"Add a search box to the menu"}}),
+        ),
+        mk(
+            serde_json::json!({"type":"queue-operation","operation":"enqueue","sessionId":"shapes","content":"x"}),
+        ),
+        mk(
+            serde_json::json!({"type":"attachment","sessionId":"shapes","attachment":{"type":"date","content":"today"}}),
+        ),
+        mk(
+            serde_json::json!({"type":"user","sessionId":"shapes","message":{"role":"user","content":"<system-reminder>be brief</system-reminder>Make the box wider"}}),
+        ),
+        mk(
+            serde_json::json!({"type":"user","sessionId":"shapes","message":{"role":"user","content":"<pasted_content id=\"a1\">Rename the menu</pasted_content>"}}),
+        ),
+        // new: an attachment twice, a top-level type, and a note in the user's seat
+        mk(
+            serde_json::json!({"type":"attachment","sessionId":"shapes","attachment":{"type":"brand_new_note","content":"x"}}),
+        ),
+        mk(
+            serde_json::json!({"type":"attachment","sessionId":"shapes","attachment":{"type":"brand_new_note","content":"y"}}),
+        ),
+        mk(serde_json::json!({"type":"mystery-record","sessionId":"shapes"})),
+        mk(
+            serde_json::json!({"type":"user","sessionId":"shapes","message":{"role":"user","content":"<harness-ping kind=\"tick\">wake up</harness-ping>"}}),
+        ),
+    ];
+    std::fs::write(&p, lines.concat()).unwrap();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let shapes = e.ledger.shapes().unwrap();
+    let keys: Vec<(&str, u64)> = shapes.iter().map(|s| (s.key.as_str(), s.count)).collect();
+    assert_eq!(
+        keys,
+        vec![
+            ("claude:attachment:brand_new_note", 2),
+            ("claude:type:mystery-record", 1),
+            ("claude:user_tag:harness-ping", 1),
+        ],
+        "each line of a new shape counted, known ones never"
+    );
+    let first = &shapes[0];
+    assert_eq!(first.first_line, 6);
+    assert!(first.first_path.ends_with("shapes.jsonl"));
+
+    // a later pass over new lines adds to it; where it first came stays
+    let more = mk(
+        serde_json::json!({"type":"attachment","sessionId":"shapes","attachment":{"type":"brand_new_note","content":"z"}}),
+    );
+    std::fs::write(&p, lines.concat() + &more).unwrap();
+    e.ingest_file(Harness::Claude, &p.to_string_lossy())
+        .await
+        .unwrap();
+    let again = e.ledger.shapes().unwrap();
+    let note = again
+        .iter()
+        .find(|s| s.key == "claude:attachment:brand_new_note")
+        .unwrap();
+    assert_eq!((note.count, note.first_line), (3, 6));
+    // and the state the dashboard reads carries them
+    let st = mimetic::view::state(&e, 7, false).unwrap();
+    assert_eq!(st.shapes.len(), 3);
+}
+
+#[test]
+fn notes_riding_along_and_new_harness_tags_are_not_your_words() {
+    use mimetic::model::EventKind;
+    use mimetic::transcript::{unknown_tag, user_kind};
+    // what you were looking at rides along with what you wrote: only your words stay
+    let k = user_kind(
+        "<preview-annotation-context>The attached image is a screenshot.</preview-annotation-context>\n\nthe back button is broken",
+    );
+    assert!(
+        matches!(k, Some(EventKind::UserPrompt { ref text }) if text == "the back button is broken"),
+        "{k:?}"
+    );
+    let k = user_kind(
+        "<artifact-view-context artifact=\"x\">{\"mode\":\"canvas\"}</artifact-view-context>\nmake the dot red",
+    );
+    assert!(
+        matches!(k, Some(EventKind::UserPrompt { ref text }) if text == "make the dot red"),
+        "{k:?}"
+    );
+    // a slash command's instructions aren't yours; a fork's directive is the agent's brief
+    assert!(
+        user_kind("<create-pr-command>\n## Overview\nCreate a pull request\n</create-pr-command>")
+            .is_none()
+    );
+    assert!(matches!(
+        user_kind(
+            "<fork-boilerplate>\nYou are a worker fork. Execute ONE directive.\n</fork-boilerplate>\nRun the tests"
+        ),
+        Some(EventKind::Relayed { .. })
+    ));
+    // tags rules know are not new; plain words and pasted text aren't either
+    for known in [
+        "<task-notification><status>completed</status></task-notification>",
+        "<system-reminder>x</system-reminder>Fix the build",
+        "<pasted_content id=\"b2\">Add tests</pasted_content>",
+        "Fix the <div> in the header",
+        "<3 thanks, now add the footer",
+    ] {
+        assert_eq!(unknown_tag(known), None, "{known}");
+    }
+    // Claude Code's note about its other sessions, behind reminders, isn't yours
+    assert!(user_kind("<system-reminder>x</system-reminder>\n<side-sessions-event kind=\"done\">a side session finished</side-sessions-event>").is_none());
+    // ordinary text that happens to start with "<" isn't a tag
+    for words in [
+        "<div class=\"a\">hi</div> why is this off",
+        "<div> is misaligned on the settings page",
+        "<https://example.com> is broken",
+        "<Button onClick> fails, fix it",
+        "<T> should be generic",
+    ] {
+        assert_eq!(unknown_tag(words), None, "{words}");
+    }
+    assert_eq!(
+        unknown_tag("<harness-ping kind=\"tick\">wake up</harness-ping>").as_deref(),
+        Some("harness-ping")
+    );
+    // a new note right behind a known one is still found
+    assert_eq!(
+        unknown_tag("<ide_opened_file>a.rs</ide_opened_file>\n<brand-new>x</brand-new>").as_deref(),
+        Some("brand-new")
+    );
+    // a shape a later version learned stops showing
+    use mimetic::transcript::known_now;
+    assert!(known_now("claude:attachment:queued_command"));
+    assert!(known_now("claude:user_tag:create-pr-command"));
+    assert!(known_now("codex:event_msg:token_count"));
+    assert!(!known_now("claude:attachment:brand_new_note"));
+    assert!(!known_now("claude:user_tag:harness-ping"));
+}
+
+#[test]
+fn harness_notes_saved_as_yours_are_forgotten_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = dir.path().join("ledger.db");
+    let at = |line: u64| mimetic::model::Pointer {
+        path: "chat.jsonl".into(),
+        line,
+    };
+    {
+        let l = Ledger::open(&db).unwrap();
+        l.upsert_thread("chat", "claude", None, Some("chat.jsonl"), None)
+            .unwrap();
+        // another session's event, saved as yours before the rule knew it
+        let ev = l
+            .add_prompt(
+                "chat",
+                "<side-sessions-event kind=\"done\">the side session finished the export</side-sessions-event>",
+                &at(1),
+            )
+            .unwrap();
+        l.add_todo("chat", ev, "Finish the export").unwrap();
+        // one you marked yourself keeps its message
+        let marked = l
+            .add_prompt(
+                "chat",
+                "<side-sessions-event kind=\"done\">rename the menu</side-sessions-event>",
+                &at(2),
+            )
+            .unwrap();
+        let kept = l.add_todo("chat", marked, "Rename the menu").unwrap();
+        l.mark_by_you(kept, false).unwrap();
+        // your own words that start with "<" stay
+        let mine = l
+            .add_prompt("chat", "<div> overlaps the footer, fix it", &at(3))
+            .unwrap();
+        l.add_todo("chat", mine, "Fix the div overlapping the footer")
+            .unwrap();
+    }
+    rusqlite::Connection::open(&db)
+        .unwrap()
+        .execute_batch("PRAGMA user_version=8")
+        .unwrap();
+    let e = engine_at(&db);
+    let left: Vec<String> = e
+        .ledger
+        .todos("chat")
+        .unwrap()
+        .into_iter()
+        .map(|t| t.text)
+        .collect();
+    assert_eq!(
+        left,
+        vec!["Rename the menu", "Fix the div overlapping the footer"]
+    );
+    assert_eq!(e.ledger.prompts("chat").unwrap().len(), 2);
+}

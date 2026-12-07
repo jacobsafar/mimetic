@@ -5,6 +5,16 @@ use crate::model::{Event, Harness};
 
 /// Parse `text` (the new bytes of a transcript file) starting at 1-based line `first_line`.
 pub fn parse(harness: Harness, path: &str, text: &str, first_line: u64) -> Vec<Event> {
+    parse_noting(harness, path, text, first_line).0
+}
+
+/// Parse, and also note the lines whose shape Mimetic doesn't know (see `Shape`).
+pub fn parse_noting(
+    harness: Harness,
+    path: &str,
+    text: &str,
+    first_line: u64,
+) -> (Vec<Event>, Vec<Shape>, Option<String>) {
     let mut out = Vec::new();
     let mut session = SessionCtx::default();
     for (i, raw) in text.lines().enumerate() {
@@ -21,7 +31,107 @@ pub fn parse(harness: Harness, path: &str, text: &str, first_line: u64) -> Vec<E
             Harness::Codex => codex::parse_line(&v, path, line, &mut session, &mut out),
         }
     }
-    out
+    (out, session.shapes, session.cwd)
+}
+
+/// A kind of transcript line Mimetic doesn't know, like `claude:attachment:new_thing` or
+/// `claude:user_tag:new-note`. Harnesses change their formats without warning, and a line read
+/// wrong (a harness note taken for your words, your words never read) fails quietly; noting the
+/// shapes it has never seen makes the next change show up on the dashboard the day it lands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Shape {
+    pub key: String,
+    /// the first line it was on
+    pub line: u64,
+    /// how many lines had it
+    pub count: u64,
+}
+
+impl SessionCtx {
+    pub fn note(&mut self, key: String, line: u64) {
+        match self.shapes.iter_mut().find(|s| s.key == key) {
+            Some(s) => s.count += 1,
+            None => self.shapes.push(Shape {
+                key,
+                line,
+                count: 1,
+            }),
+        }
+    }
+}
+
+/// Tags that may open a message in the user's seat on purpose: what you pasted (and HTML you
+/// pasted), kept as yours.
+const YOURS_TAGS: &[&str] = &[
+    "pasted_content",
+    "a",
+    "b",
+    "body",
+    "button",
+    "code",
+    "div",
+    "form",
+    "h1",
+    "h2",
+    "h3",
+    "head",
+    "html",
+    "i",
+    "img",
+    "input",
+    "label",
+    "li",
+    "p",
+    "pre",
+    "script",
+    "section",
+    "span",
+    "style",
+    "svg",
+    "table",
+    "td",
+    "template",
+    "tr",
+    "ul",
+];
+
+/// The tag a user-seat message opens with when no rule knows it: a harness note Mimetic may be
+/// taking for your words. `None` for plain words and for every tag a rule above handles. Only a
+/// lowercase tag that's closed later counts, so "<div> is off" or "<T> generic" aren't tags.
+pub fn unknown_tag(text: &str) -> Option<String> {
+    // what's left once known notes are cut: a new note can sit right behind one
+    let cleaned = strip_blocks(text);
+    let t = cleaned.trim_start();
+    let rest = t.strip_prefix('<')?;
+    let name: String = rest
+        .chars()
+        .take_while(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || *c == '-' || *c == '_')
+        .collect();
+    if !name.starts_with(|c: char| c.is_ascii_lowercase())
+        || !rest[name.len()..].starts_with([' ', '>', '\n', '/'])
+        || !t.contains(&format!("</{name}"))
+        || YOURS_TAGS.contains(&name.as_str())
+        || is_injected(t)
+        || is_relayed(t)
+    {
+        return None;
+    }
+    Some(name)
+}
+
+/// Whether the current rules know a shape noted earlier (a later version learned it), so the
+/// dashboard stops warning about it.
+pub fn known_now(key: &str) -> bool {
+    let mut parts = key.splitn(3, ':');
+    let (Some(h), Some(kind), Some(name)) = (parts.next(), parts.next(), parts.next()) else {
+        return false;
+    };
+    match (h, kind) {
+        (_, "user_tag") => unknown_tag(&format!("<{name}>x</{name}>")).is_none(),
+        ("claude", _) => claude::knows(kind, name),
+        ("codex", _) => codex::knows(kind, name),
+        _ => false,
+    }
 }
 
 /// Guess the harness from a transcript path.
@@ -42,6 +152,8 @@ pub struct SessionCtx {
     /// Codex writes the user's words twice (event_msg and response_item); keep one.
     pub last_user: Option<String>,
     pub last_agent: Option<String>,
+    /// shapes of line this pass didn't know, each once with its count
+    pub shapes: Vec<Shape>,
 }
 
 /// Prompts that a harness injects on the user's behalf. They are not the user's words,
@@ -83,6 +195,10 @@ pub fn is_injected(text: &str) -> bool {
         || t.starts_with("Delegated task node:")
         || t.starts_with("<ci-monitor-event")
         || t.starts_with("<artifact-content-authored-by-others")
+        // a slash command's instructions, like a skill's
+        || t.starts_with("<create-pr-command")
+        // Claude Code's note about its other sessions, in the user's seat
+        || t.starts_with("<side-sessions-event")
 }
 
 /// Messages another agent sent into the thread in the user's seat. T3 Code tags its hand-offs
@@ -104,6 +220,8 @@ pub fn is_relayed(text: &str) -> bool {
         || t.starts_with("Another Claude session sent a message")
         || t.starts_with("<cross-session-message")
         || t.starts_with("<agent-message")
+        // a worker fork's directive, written by the agent that forked it
+        || t.starts_with("<fork-boilerplate")
 }
 
 /// The user-seat message as an event: the user's own prompt, a relayed one, or nothing.
@@ -131,19 +249,25 @@ pub fn user_kind(text: &str) -> Option<crate::model::EventKind> {
     }
 }
 
-/// Harness notes that ride along inside a user message (reminders, IDE selections). They are
-/// not the user's words, so they are cut out before anything reads the message.
+/// Harness notes that ride along inside a user message (reminders, IDE selections, what you were
+/// looking at). They are not the user's words, so they are cut out before anything reads it.
+const STRIPPED: &[&str] = &[
+    "system-reminder",
+    "system-note",
+    "ide_selection",
+    "ide_opened_file",
+    "user-prompt-submit-hook",
+    // T3 Code's quotes of earlier replies, when you answer part of one
+    "assistant_citations",
+    // the artifact or simulator screenshot you were looking at when you wrote
+    "artifact-view-context",
+    "preview-annotation-context",
+];
+
+/// Cut the harness notes (`STRIPPED`) out of a user message.
 pub fn strip_blocks(text: &str) -> String {
     let mut out = text.to_string();
-    for tag in [
-        "system-reminder",
-        "system-note",
-        "ide_selection",
-        "ide_opened_file",
-        "user-prompt-submit-hook",
-        // T3 Code's quotes of earlier replies, when you answer part of one
-        "assistant_citations",
-    ] {
+    for tag in STRIPPED {
         let (open, close) = (format!("<{tag}"), format!("</{tag}>"));
         while let Some(i) = out.find(&open) {
             match out[i..].find(&close) {
