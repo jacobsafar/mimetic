@@ -87,11 +87,12 @@ fn negated(before: &str) -> bool {
         .rsplit(['.', ';', ':', ',', '\u{2014}', '!', '?'])
         .next()
         .unwrap_or("");
-    clause
-        .split_whitespace()
-        .rev()
-        .take(3)
-        .any(|w| NOT.contains(&w.trim_matches(|c: char| !c.is_alphanumeric())))
+    clause.split_whitespace().rev().take(3).any(|w| {
+        let w = w.replace('\u{2019}', "'");
+        let w = w.trim_matches(|c: char| !c.is_alphanumeric() && c != '\'');
+        let w = w.strip_suffix("'s").unwrap_or(w);
+        NOT.contains(&w) || w.ends_with("n't")
+    })
 }
 
 /// An offer to carry on with what's already asked: that gets the nudge, not a wait.
@@ -421,6 +422,10 @@ mod tests {
             // a hand-over early on, then a long report
             "Run this in your terminal first.\n1\n2\n3\n4\n5\n6\n7\nAll green now.",
             "```\nrun it in your terminal\n```\nDone.",
+            "All merged. Nothing's waiting on you.",
+            "Done; nothing\u{2019}s waiting on you.",
+            "Deployed. There isn't anything waiting on you.",
+            "Merged on green, so I don't need your approval.",
         ] {
             assert!(waiting_on_you(msg).is_none(), "{msg}");
         }
