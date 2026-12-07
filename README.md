@@ -12,7 +12,7 @@ on. It makes sure you get what you asked for; it isn't in charge of shipping, so
 PR, merge or deploy you didn't ask for.
 
 It is **read-only** unless you say otherwise: it never types into a chat. The one thing you can turn
-on, chat by chat, is letting it speak for you (right-click the drop > **Speak for me in this chat**).
+on, chat by chat, is letting it speak for you (**Speak for me in this chat** on the dashboard).
 Then, when the agent stops with to-dos still open, Mimetic sends your next message: the nudge. In
 a T3 Code chat running Claude it goes in as a message (`t3 thread send`; T3 marks it as sent through its tools),
 elsewhere Mimetic's Stop hook hands it to Claude Code or Codex. Never twice in a row, never while its sub-agents are still working,
@@ -28,32 +28,30 @@ your go"), Mimetic doesn't answer for you; only "want me to carry on?" with your
 ## Install
 
 Download `Mimetic-<version>.dmg` from [Releases](https://github.com/jacobsafar/mimetic/releases),
-open it and drag Mimetic into Applications. It's a menu-bar app with the watcher inside it, so
-there's nothing to run in Terminal. Apple silicon, macOS 13 or later.
+open it and drag Mimetic into Applications. It's a Dock app with the watcher inside it, so
+there's nothing to run in Terminal. Closing its window keeps it watching; quit it from the Dock to stop. Apple silicon, macOS 13 or later.
 
 Until releases are signed with a Developer ID, macOS blocks the first open: go to System
 Settings > Privacy & Security and click Open Anyway.
 
 ## Use it
 
-1. **Drop it on a chat.** Switch drops on from the menu bar. A tray in the bottom-right corner holds
-   a liquid-metal drop: drag it onto a chat (a T3 Code thread in the sidebar, Claude Code in a
-   terminal, Codex). Mimetic works out which thread it is, or asks with a short list when it
-   can't tell. The drop then docks in the tray beside the others and takes the thread's color
-   (macOS can't put it inside another app's window, and one chasing a chat row lags). Hover for its name, click for its to-dos, right-click to open its chat, change or detach it (the dashboard has Open chat and Detach too), and press
-   ⌥⌘M to see every drop's name.
-2. **Allow Accessibility** (System Settings > Privacy & Security > Accessibility) so drops can read
-   the chat they land on. Then quit and reopen Mimetic once.
+1. **Pick the chats to watch.** Open Mimetic: its window is the dashboard. Click **Watch a chat…**
+   for a list of your recent chats (T3 Code, Claude Code, Codex), or **Watch every new T3 thread
+   automatically**. Each watched chat shows as a drop, colored by its state, and the Dock icon
+   counts the ones waiting on you. **Stop watching** takes one off.
+2. **Allow Accessibility** (System Settings > Privacy & Security > Accessibility), only if you
+   want **Open chat** to jump to the thread's row in T3 Code's sidebar. macOS asks the first time.
 3. **Connect your accounts and turn on the AI judge** in Settings. Like T3 Code, Mimetic uses the
    Claude Code or Codex you're already signed in to (`claude auth login`, `codex login`); it never
    asks for a password, key or token. Connect as many accounts as you like, each in its own folder
    (`CLAUDE_CONFIG_DIR`, `CODEX_HOME`), or click **Import from T3 Code** to bring over T3 Code's. Mimetic
    reads the chats in each one, and the judge asks them in order, moving on when one is signed out
    or out of usage. Without the judge, Mimetic matches words, which is often wrong.
-4. **Open the dashboard** (⌘D in the menu) to see each watched chat: its to-dos, the proof behind
+4. **Read the dashboard** (⌘D brings it back) to see each watched chat: its to-dos, the proof behind
    each checked item, what Mimetic would say as you, and what it saw.
 
-Only chats with a drop on them show up. Settings can also connect Mimetic's hook to Claude Code
+Only the chats you watch show up. Settings can also connect Mimetic's hook to Claude Code
 and Codex so it hears the moment an agent stops.
 
 ## How it works
@@ -68,28 +66,25 @@ and Codex so it hears the moment an agent stops.
   that does it, the build, test, install or PR when that's what you asked for, or the reply that
   gives you the ideas or answer you asked for. An agent saying "done" only makes it *claimed*.
   The judge also sees what the agent did right after each older ask, so work finished early in a
-  long chat still counts. When you drop on a chat that's already going, the drop asks you
-  about anything it can't see proof for. With the judge on, Claude or
+  long chat still counts. With the judge on, Claude or
   Codex checks a watched chat when its agent stops, and only when there's open work and something
   new since its last look (it's sent only what's new). The Stop hook waits for that answer, up to
   about a minute, so the nudge is decided on it; if the judge fails or is slow, the agent stops as
   usual and the chat shows as unchecked. It can also mark an item as not a to-do. After updating,
   click **Connect Claude Code and Codex** in Settings once so the Stop hook gets the longer wait.
 - **Jev, if you add a TypeSafe key.** With a key in Settings (kept in your Keychain), TypeSafe's
-  Jev decides for every event in the chats you attached a drop to: which to-do it's about, and
-  whether it's proof or the answer you asked for. It reads each attached chat once from the start,
-  many events at once, and keeps up as new lines arrive. Only attached chats are sent to TypeSafe;
+  Jev decides for every event in the chats you watch: which to-do it's about, and
+  whether it's proof or the answer you asked for. It reads each watched chat once from the start,
+  many events at once, and keeps up as new lines arrive. Only watched chats are sent to TypeSafe;
   everything else stays on the Mac. Claude still writes the plain versions and the nudges.
 - **Questions are yours.** When the agent stops on a question ("Which would you like?", "Should I
-  also add a test?"), Mimetic doesn't answer for you, even with speaking for you on: the drop turns
+  also add a test?"), Mimetic doesn't answer for you, even with speaking for you on: the chat turns
   gold and waits for you.
-- **Chats with no window.** For a chat you can't drop onto, pick it from the menu bar under
-  **Watch a chat without a drop**.
-- **New T3 threads, watched for you.** With **Watch new T3 threads automatically** on (menu bar),
+- **New T3 threads, watched for you.** With **Watch every new T3 thread automatically** on (dashboard, or the Dock icon's menu),
   every T3 Code thread you start from then on (on Claude; Mimetic reads T3's Claude threads) is
-  watched from the menu bar with **Speak for me** on. Threads an agent starts, sub-agents (they
-  come along with their thread as always) and threads from before you turned it on aren't. Detach
-  one and it stays detached, even after T3 hands it to another account. A thread quiet for 30 days
+  watched with **Speak for me** on. Threads an agent starts, sub-agents (they
+  come along with their thread as always) and threads from before you turned it on aren't. Stop watching
+  one and it stays unwatched, even after T3 hands it to another account. A thread quiet for 30 days
   leaves the list.
 - **It remembers little.** Noise is forgotten at once, maybe-relevant events sit in a short
   attention buffer, and proof is kept as a pointer (file and line) into the transcript, never as
@@ -131,7 +126,7 @@ mimetic reset --yes      # clear the ledger
 | `MIMETIC_PROVIDERS` | Your accounts list (default `~/Library/Application Support/mimetic/providers.json`) |
 | `MIMETIC_JUDGE_MODEL` | Model for the judge (default `sonnet` for Claude) |
 | `ANTHROPIC_API_KEY` | Optional: Claude extracts to-dos instead of the rules |
-| `TYPESAFE_API_KEY` | Optional: Jev decides for every event in the chats you attach a drop to |
+| `TYPESAFE_API_KEY` | Optional: Jev decides for every event in the chats you watch |
 | `MIMETIC_BACKFILL_HOURS` | How far back to read on start (48) |
 | `MIMETIC_DB`, `MIMETIC_PORT`, `MIMETIC_T3_DB` | Where things are |
 
@@ -143,7 +138,7 @@ mimetic reset --yes      # clear the ledger
 - `src/judge_cli.rs` asks Claude Code or Codex, through their own sign-in
 - `src/ledger.rs` is the SQLite ledger; `src/engine.rs` ties it together
 - `src/t3.rs` reads T3 Code's thread titles; `src/view.rs` shapes the app's data
-- `ui/` is the dashboard and the drop; `mac/` is the menu-bar app and packaging
+- `ui/` is the dashboard; `mac/` is the Dock app and packaging
 
 ## Contributing
 

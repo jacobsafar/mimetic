@@ -34,7 +34,7 @@ not as a PR. Agree on the approach there first; a feature PR without that may be
    may be closed.
 
 Use a conventional title in plain words: `fix(extract): pasted git output isn't a to-do`,
-`feat(drops): ...`, `docs: ...`.
+`feat(app): ...`, `docs: ...`.
 
 ## Develop
 
@@ -53,8 +53,8 @@ Before you push: `cargo fmt`, `cargo clippy --all-targets -- -D warnings`, `carg
 same checks on Linux and builds the Mac app on macOS; both must pass before a merge.
 
 Where things are: `src/transcript/` (readers), `src/extract.rs` (to-dos), `src/triage.rs` (proof),
-`src/judge_cli.rs` (the AI judge), `src/engine.rs`, `src/ledger.rs`, `src/view.rs`, `ui/` (dashboard
-and drop), `mac/` (menu-bar app and packaging).
+`src/judge_cli.rs` (the AI judge), `src/engine.rs`, `src/ledger.rs`, `src/view.rs`, `ui/` (dashboard),
+`mac/` (Dock app and packaging).
 
 ## Conduct and security
 

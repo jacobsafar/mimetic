@@ -107,7 +107,7 @@ const TONE={needs_you:"gold",failing:"crimson",speaking:"cobalt",working:"silver
 const SHORT={gold:"Needs you",crimson:"Failing",cobalt:"Speaking",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const WORD={gold:"Needs you",crimson:"Failing",cobalt:"Would speak up as you",silver:"Working",gunmetal:"Paused",emerald:"Done"};
 const FB=window.METAL_FB||{};
-// inside the Mac app, the dashboard can open a chat and detach it
+// inside the Mac app, the dashboard can open a chat, and pick the chats Mimetic watches
 const app=window.webkit?.messageHandlers?.mimetic;
 const wordOf=t=>{const k=toneOf(t);return k==="cobalt"&&t.spoke?"Spoke up as you":WORD[k]};
 const $=id=>document.getElementById(id);
@@ -117,7 +117,9 @@ const fname=p=>(p||"").split("/").pop();
 function ago(ts){if(!ts)return"";const s=(Date.now()-new Date(ts))/1000;if(isNaN(s))return"";if(s<60)return"just now";if(s<3600)return Math.floor(s/60)+" min ago";if(s<86400)return Math.floor(s/3600)+" h ago";return Math.floor(s/86400)+" d ago"}
 function time(ts){const d=new Date(ts);return isNaN(d)?"":d.toLocaleTimeString([],{hour:"numeric",minute:"2-digit"})}
 
-let data=null,sel=null,lineTone=null,doneOpen=false,openSet=new Set(),seenOpen=false,doneTodosOpen=false;
+let data=null,sel=null,lineTone=null,doneOpen=false,openSet=new Set(),seenOpen=false,doneTodosOpen=false,picking=null,auto=null;
+// the app says whether new T3 threads are watched automatically
+window.appState=s=>{auto=!!s.auto;if(data&&!sel&&!lineTone)renderPanel()};
 try{sel=location.hash.startsWith("#t=")?decodeURIComponent(location.hash.slice(3)):null;doneOpen=localStorage.getItem("mimetic.doneOpen")==="1"}catch(e){}
 
 const stage=$("stage");
@@ -181,6 +183,8 @@ function layout(){
 requestAnimationFrame(layout);
 
 async function poll(){
+  // nothing to show while the window is hidden or closed
+  if(document.hidden&&data)return;
   // sub-agents of your chats come along, shown inside their parent rather than as drops of their own
   try{data=await (await fetch("/api/state")).json();data.all=data.threads;data.threads=data.all.filter(t=>!t.parent||!data.all.some(p=>p.id===t.parent));$("foot").classList.remove("off")}
   catch(e){$("foot")&&$("foot").classList.add("off");return}
@@ -240,17 +244,17 @@ function renderPanel(){
   const P=$("panel");
   if(document.activeElement&&P.contains(document.activeElement)&&document.activeElement.tagName==="SUMMARY"){}
   if(!data.threads.length){
-    P.innerHTML=`<h5>No drops attached</h5><div class="st2">Mimetic watches only the chats you choose. Drag the drop from the tray in the bottom-right corner of your screen onto a chat in T3 Code, Claude Code or Codex, and its thread shows up here.</div>`;return;
+    P.innerHTML=`<h5>No chats watched yet</h5><div class="st2">Mimetic watches only the chats you choose.${app?" Pick one below, or let it follow every new T3 Code thread you start.":" Pick them in the Mimetic app."}</div>${watchHTML()}`;return;
   }
   const t=data.all.find(x=>x.id===sel);
   if(!t&&lineTone){
     const ids=data.threads.filter(x=>toneOf(x)===lineTone);
-    P.innerHTML=`<div><h5>${SHORT[lineTone]}</h5><div class="meta"><span class="tw">${ids.length} ${ids.length===1?"thread":"threads"}</span> in this folder</div></div><div class="st2">Hover a drop to see its thread, or pick one here.</div><div class="agents">${ids.map(x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(lineTone)}<b>${esc(x.title)}</b><span>${esc(x.app)} · ${x.done} of ${x.todos.length} done</span></button>`).join("")}</div><div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
+    P.innerHTML=`<div><h5>${SHORT[lineTone]}</h5><div class="meta"><span class="tw">${ids.length} ${ids.length===1?"chat":"chats"}</span> in this folder</div></div><div class="st2">Hover a drop to see its chat, or pick one here.</div><div class="agents">${ids.map(x=>`<button class="ag" data-go="${esc(x.id)}">${orbHTML(lineTone)}<b>${esc(x.title)}</b><span>${esc(x.app)} · ${x.done} of ${x.todos.length} done</span></button>`).join("")}</div><div class="btnrow"><button class="btn" data-back="1">All chats</button></div>`;
     return;
   }
   if(!t){
     const cnt={};data.threads.forEach(x=>{const k=toneOf(x);cnt[k]=(cnt[k]||0)+1});
-    P.innerHTML=`<h5>${data.threads.length} drops</h5><div class="st2">${ORDER.filter(k=>cnt[k]).map(k=>`<button class="lk2" data-line="${k}">${cnt[k]} ${esc(WORD[k].toLowerCase())}</button>`).join(" · ")}</div><div class="st2">Each drop is one overwatcher, sized by how much its thread is doing. Drops sit in folders by state, and a drop slides to its new folder when its state changes. Finished threads settle into a Done folder that stays closed until you open it. Hover a drop to see its thread, or click it to open its checklist.</div>`;
+    P.innerHTML=`<h5>${data.threads.length} ${data.threads.length===1?"chat":"chats"} watched</h5><div class="st2">${ORDER.filter(k=>cnt[k]).map(k=>`<button class="lk2" data-line="${k}">${cnt[k]} ${esc(WORD[k].toLowerCase())}</button>`).join(" · ")}</div><div class="st2">Each drop is one chat, sized by how much it's doing, in a folder by its state. Finished chats settle into a Done folder that stays closed until you open it. Hover a drop to see its chat, or click it to open its checklist.</div>${watchHTML()}`;
     return;
   }
   const tone=toneOf(t);
@@ -261,10 +265,20 @@ function renderPanel(){
     ${decisionsHTML(t)}
     ${t.spoke?`<div class="say"><div class="h">Said as you ${esc(ago(t.spoke.at))} (${esc(time(t.spoke.at))})</div><p>${esc(t.spoke.detail)}</p><div class="h" style="color:#6b737c">${t.spoke_in_t3?`It went into the chat as a message starting “[Mimetic, speaking for you]”. T3 Code marks it as sent through its tools, not typed by you.`:`The agent got this as Stop hook feedback, so ${esc(t.app)} shows it as a hook note starting “[Mimetic, speaking for you]”, not as a message from you.`}</div></div>`:""}
     ${t.draft&&tone!=="emerald"&&!(t.spoke&&t.spoke.detail.endsWith(t.draft))?`<div class="say"><div class="h">${t.parent?"Would tell this sub-agent":t.send?"Says as you when the agent stops":"Would say as you"}${tone==="cobalt"?" (it stopped early)":""}</div><p>${esc(t.draft)}</p><div class="h" style="color:#6b737c">${t.send?"Speaking for you is on in this chat.":"Only drafted."}</div></div>`:""}
-    ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button>${app?`<button class="btn" data-openchat="1">Open chat</button><button class="btn" data-detach="1">Detach</button>`:""}</div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops with to-dos open, Mimetic sends the nudge as you. Questions the agent asks wait for you.</div>`}
+    ${t.parent?"":`<div class="btnrow"><button class="btn" data-send="${t.send?0:1}">${t.send?"Stop speaking for me here":"Speak for me in this chat"}</button>${app&&t.app==="T3 Code"?`<button class="btn" data-openchat="1">Open chat</button>`:""}${app?`<button class="btn" data-detach="1">Stop watching</button>`:""}</div><div class="h" style="font-size:11px;color:var(--winm)">When the agent stops with to-dos open, Mimetic sends the nudge as you. Questions the agent asks wait for you.</div>`}
     ${t.todos.length?todosHTML(t):`<div class="st2" style="color:#8b939c">${t.origin==="agent"?"Another agent started this thread, so none of its lines are your to-dos.":"No asks found in your messages yet."}</div>`}
     <details class="seen"${seenOpen?" open":""} id="seen"><summary>${data.mode.triage==="jev"?"What Jev saw":"What Mimetic saw"} <small>${t.seen.length} recent events, newest first</small></summary>${seen||'<div class="ev"><span>Nothing since Mimetic started.</span></div>'}</details>
-    <div class="btnrow"><button class="btn" data-back="1">All drops</button></div>`;
+    <div class="btnrow"><button class="btn" data-back="1">All chats</button></div>`;
+}
+
+// inside the app: follow new T3 threads, or pick a recent chat to watch
+function watchHTML(){
+  if(!app)return"";
+  const toggle=auto===null?"":`<button class="btn" data-auto="1">${auto?"Stop watching new T3 threads automatically":"Watch every new T3 thread automatically"}</button>`;
+  if(picking===null)return`<div class="btnrow"><button class="btn" data-pick="1">Watch a chat…</button>${toggle}</div>`;
+  const watched=new Set(data.all.map(x=>x.id));
+  const list=picking.filter(x=>!x.parent&&!watched.has(x.id)).sort((a,b)=>(b.last_event_at||"").localeCompare(a.last_event_at||"")).slice(0,25);
+  return `<div class="h" style="font-size:11px;color:var(--winm);margin-top:8px">Recent chats · last 7 days</div><div class="agents">${list.map(x=>`<button class="ag" data-watch="${esc(x.id)}">${orbHTML(toneOf(x))}<b>${esc(x.title)}</b><span>${esc(x.app)} · ${esc(ago(x.last_event_at))} · Watch</span></button>`).join("")||'<div class="st2">No other chats in the last 7 days.</div>'}</div><div class="btnrow"><button class="btn" data-pick="0">Done</button>${toggle}</div>`;
 }
 
 document.addEventListener("toggle",e=>{
@@ -282,6 +296,16 @@ document.addEventListener("click",e=>{
   }
   if(b.dataset.openchat&&app){app.postMessage({open:sel});return}
   if(b.dataset.detach&&app){app.postMessage({detach:sel});sel=null;history.replaceState(null,""," ");setTimeout(poll,600);renderPanel();return}
+  if(b.dataset.auto&&app){app.postMessage({auto:"1"});return}
+  if(b.dataset.pick){
+    if(b.dataset.pick==="0"){picking=null;renderPanel();return}
+    b.disabled=true;
+    fetch("/api/state?all=true&days=7&brief=1").then(r=>r.json()).then(s=>{picking=s.threads||[];renderPanel()}).catch(()=>{b.disabled=false});
+    return;
+  }
+  if(b.dataset.watch&&app){
+    const id=b.dataset.watch;app.postMessage({watch:id});picking=picking&&picking.filter(x=>x.id!==id);renderPanel();setTimeout(poll,800);return;
+  }
   if(b.dataset.decide){
     b.disabled=true;
     fetch("/api/decision",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({id:sel,at:b.dataset.decide,choice:+b.dataset.choice})}).then(poll);
@@ -300,6 +324,7 @@ document.addEventListener("click",e=>{
 });
 addEventListener("hashchange",()=>{if(location.hash.startsWith("#t=")){sel=decodeURIComponent(location.hash.slice(3));lineTone=null;if(data){syncBeads();renderPanel()}}});
 poll();setInterval(poll,2000);
+document.addEventListener("visibilitychange",()=>{if(!document.hidden)poll()});
 </script>
 </body>
 </html>

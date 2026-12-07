@@ -2,8 +2,8 @@
 
 Mimetic is an overwatcher for AI coding threads on a Mac. It reads Claude Code, Codex and T3 Code
 threads, turns the person's own words into to-dos, checks each off only with proof, and drafts what
-they'd say when an agent stops early. A Rust watcher (`src/`) does the work; a Swift menu-bar app
-(`mac/`) puts liquid-metal drops on chats; `ui/` is the dashboard.
+they'd say when an agent stops early. A Rust watcher (`src/`) does the work; a Swift Dock app
+(`mac/`) runs it and shows the dashboard (`ui/`), where the person picks the chats it watches.
 
 This file is for coding agents working on Mimetic (and for people, too). `CLAUDE.md` points here.
 
@@ -11,7 +11,7 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
 
 1. **Read-only by default.** Mimetic never types into a chat and never writes another app's data.
    T3 Code's database is opened with `mode=ro`. The one exception is opt-in, per chat (or, with
-   "Watch new T3 threads automatically" turned on, for each T3 thread started after that): with
+   "Watch every new T3 thread automatically" turned on, for each T3 thread started after that): with
    "Speak for me in this chat" on, Mimetic sends your next message (the nudge about open to-dos):
    into a T3 Code chat running Claude through `t3 thread send`, otherwise as the Stop hook's reply. Never right
    after Mimetic spoke (`stop_hook_active`, or the stop after a T3 send), never while the chat's
@@ -19,11 +19,11 @@ This file is for coding agents working on Mimetic (and for people, too). `CLAUDE
    last nudge unless the person wrote since). In a T3 Code chat the person is in (wrote in the
    last 15 minutes) it's held, and goes once they've been away that long. When the agent stops to ask
    you something, or hands you the next step ("run this in your terminal", "needs your go"),
-   Mimetic doesn't answer for you: the drop turns gold and waits (a "want me to
+   Mimetic doesn't answer for you: the chat turns gold and waits (a "want me to
    carry on?" with your to-dos open gets the nudge, never a yes). Nothing else is sent.
 2. **Local and private.** Everything stays on the Mac unless the person turns on the AI judge
    (then only through their own Claude Code or Codex CLI) or adds a TypeSafe key for Jev (then
-   only the chats they attached a drop to). No telemetry. No keys or tokens handled
+   only the chats they watch). No telemetry. No keys or tokens handled
    by Mimetic for sign-in; API keys, if any, live in the Keychain.
 3. **What you asked for, with proof.** Mimetic makes sure what the person asked for gets done;
    it isn't in charge of shipping. "Done" needs the agent's own work to show it: the change that

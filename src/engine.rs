@@ -35,8 +35,8 @@ pub struct Engine {
     pub spoke_in_t3: HashSet<String>,
     /// held nudges (by when they were held) already sent or let go
     held_done: HashSet<String>,
-    /// the last answer to /api/state per (days, all), with what it was built from (see `state_key`)
-    pub state_cache: HashMap<(i64, bool), (StateKey, Instant, Value)>,
+    /// the last answer to /api/state per (days, all, brief), with what it was built from (see `state_key`)
+    pub state_cache: HashMap<(i64, bool, bool), (StateKey, Instant, Value)>,
     /// bumped whenever T3 Code's titles are reloaded
     pub t3_gen: u64,
     /// what the agent did right after a message of yours, by (transcript, line); kept once the
