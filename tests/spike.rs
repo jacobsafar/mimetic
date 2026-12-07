@@ -2996,3 +2996,302 @@ fn harness_notes_saved_as_yours_are_forgotten_once() {
     );
     assert_eq!(e.ledger.prompts("chat").unwrap().len(), 2);
 }
+
+fn claude_user(sid: &str, t: &str) -> String {
+    serde_json::json!({"type":"user","sessionId":sid,"cwd":"/Users/you/acme/cafe","message":{"role":"user","content":t}}).to_string()
+}
+fn claude_agent(sid: &str, t: &str) -> String {
+    serde_json::json!({"type":"assistant","sessionId":sid,"message":{"role":"assistant","content":[{"type":"text","text":t}]}}).to_string()
+}
+fn claude_tool(sid: &str, name: &str, input: serde_json::Value) -> String {
+    serde_json::json!({"type":"assistant","sessionId":sid,"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu","name":name,"input":input}]}}).to_string()
+}
+fn claude_result(sid: &str, out: &str, err: bool) -> String {
+    serde_json::json!({"type":"user","sessionId":sid,"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu","content":out,"is_error":err}]}}).to_string()
+}
+
+/// Mark a to-do claimed at `line`, the way a review that saw only the agent's word leaves it.
+fn claim(e: &Engine, thread: &str, path: &str, line: u64) -> i64 {
+    let t = e.ledger.todos(thread).unwrap().into_iter().next().unwrap();
+    e.ledger
+        .set_todo(
+            t.id,
+            "claimed",
+            &[mimetic::ledger::Evidence {
+                note: format!("claimed: claude: the agent said so (L{line}: done)"),
+                at: mimetic::model::Pointer {
+                    path: path.to_string(),
+                    line,
+                },
+            }],
+        )
+        .unwrap();
+    t.id
+}
+
+/// The P number of the first proof line in `prompt` that contains `text`.
+fn proof_number(prompt: &str, text: &str) -> u64 {
+    prompt
+        .lines()
+        .find(|l| l.starts_with('P') && l.contains(text))
+        .and_then(|l| l[1..].split_whitespace().next()?.parse().ok())
+        .unwrap_or_else(|| panic!("no proof line with {text:?} in:\n{prompt}"))
+}
+
+#[tokio::test]
+async fn a_claim_whose_proof_came_earlier_in_the_chat_settles() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("menu.jsonl");
+    let s = "menu";
+    let lines = [
+        claude_user(s, "Translate the menu into German"),
+        claude_tool(s, "Bash", serde_json::json!({"command":"./l10n apply de"})),
+        claude_result(s, "applied 40 units to de.json; check passed", false),
+        claude_agent(s, "All 40 menu units are in German and the check passed."),
+    ];
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let id = claim(&e, s, &path, 4);
+
+    let prompt = e.proof_prompt(s).unwrap().expect("a claim to check");
+    assert!(
+        prompt.contains("TO-DO 1: Translate the menu into German"),
+        "{prompt}"
+    );
+    let k = proof_number(&prompt, "check passed");
+    let answer = format!(
+        "[{{\"id\":1,\"status\":\"done\",\"proof\":{k},\"why\":\"the apply check passed\"}}]"
+    );
+    assert_eq!(e.apply_proof(s, &answer, "claude").unwrap(), 1);
+    let t = e
+        .ledger
+        .todos(s)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap();
+    assert_eq!(t.status, "done");
+    assert_eq!(
+        t.evidence[0].at.line, 3,
+        "the result is the proof: {:?}",
+        t.evidence
+    );
+    assert!(
+        t.evidence[0]
+            .note
+            .starts_with("proof: claude: the apply check passed"),
+        "{:?}",
+        t.evidence
+    );
+
+    // a later review that sees only the claim line doesn't undo the proof it wasn't shown
+    let (_, ids) = e.review_prompt(s).unwrap().unwrap();
+    let n = ids.iter().position(|i| *i == id).unwrap() + 1;
+    let answer =
+        format!("[{{\"id\":{n},\"status\":\"claimed\",\"line\":4,\"why\":\"only said so\"}}]");
+    e.apply_review(s, &ids, &answer, "claude").unwrap();
+    let t = e
+        .ledger
+        .todos(s)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap();
+    assert_eq!(t.status, "done", "{:?}", t.evidence);
+    assert_eq!(t.evidence[0].at.line, 3);
+}
+
+#[tokio::test]
+async fn a_claim_whose_work_a_helper_did_settles_from_the_helpers_transcript() {
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("par.jsonl");
+    let sub_dir = dir.path().join("par").join("subagents");
+    std::fs::create_dir_all(&sub_dir).unwrap();
+    let child = sub_dir.join("agent-abc123def.jsonl");
+    let s = "par";
+    std::fs::write(
+        &parent,
+        [
+            claude_user(s, "Build the export button"),
+            claude_tool(s, "Agent", serde_json::json!({"description":"export button","prompt":"Build the export button"})),
+            claude_result(s, "The button is in. agentId: abc123def", false),
+            claude_agent(s, "The export button is built."),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    std::fs::write(
+        &child,
+        [
+            claude_user(s, "Build the export button"),
+            claude_tool(s, "Write", serde_json::json!({"file_path":"src/export.rs"})),
+            claude_result(s, "File created successfully at: src/export.rs", false),
+            claude_agent(s, "Done."),
+        ]
+        .join("\n")
+            + "\n",
+    )
+    .unwrap();
+    let (pp, cp) = (
+        parent.to_string_lossy().to_string(),
+        child.to_string_lossy().to_string(),
+    );
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &pp).await.unwrap();
+    e.ingest_file(Harness::Claude, &cp).await.unwrap();
+    let id = claim(&e, s, &pp, 4);
+
+    let prompt = e.proof_prompt(s).unwrap().expect("a claim to check");
+    let k = proof_number(&prompt, "File created successfully at: src/export.rs");
+    let answer = format!(
+        "[{{\"id\":1,\"status\":\"done\",\"proof\":\"P{k}\",\"why\":\"the helper wrote it\"}}]"
+    );
+    assert_eq!(e.apply_proof(s, &answer, "claude").unwrap(), 1);
+    let t = e
+        .ledger
+        .todos(s)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap();
+    assert_eq!(t.status, "done");
+    assert!(
+        t.evidence[0]
+            .at
+            .path
+            .ends_with("par/subagents/agent-abc123def.jsonl"),
+        "points into the helper's transcript: {:?}",
+        t.evidence
+    );
+    assert_eq!(t.evidence[0].at.line, 3);
+}
+
+#[tokio::test]
+async fn a_claim_without_proof_stays_claimed_and_is_asked_about_once() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("deploy.jsonl");
+    let s = "deploy";
+    let lines = [
+        claude_user(s, "Run the migration on staging"),
+        claude_tool(
+            s,
+            "Bash",
+            serde_json::json!({"command":"./migrate staging"}),
+        ),
+        claude_result(s, "error: connection refused", true),
+        claude_agent(s, "The migration ran on staging."),
+    ];
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let id = claim(&e, s, &path, 4);
+
+    let prompt = e.proof_prompt(s).unwrap().expect("a claim to check");
+    // a failed run cited as proof doesn't settle it
+    let k = proof_number(&prompt, "connection refused");
+    let answer = format!("[{{\"id\":1,\"status\":\"done\",\"proof\":{k},\"why\":\"it ran\"}}]");
+    assert_eq!(e.apply_proof(s, &answer, "claude").unwrap(), 0);
+    let t = e
+        .ledger
+        .todos(s)
+        .unwrap()
+        .into_iter()
+        .find(|t| t.id == id)
+        .unwrap();
+    assert_eq!(t.status, "claimed");
+    // asked once: the same claim isn't asked about again
+    assert!(e.proof_prompt(s).unwrap().is_none());
+
+    // a new claim (the agent said it again, later) is checked anew; a helper-less claim with
+    // nothing that led to it is settled as a claim without asking
+    let more = [claude_agent(s, "Retried; it's fine now.")];
+    std::fs::write(&p, lines.join("\n") + "\n" + &more.join("\n") + "\n").unwrap();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    claim(&e, s, &path, 5);
+    let again = e
+        .proof_prompt(s)
+        .unwrap()
+        .expect("the new claim is asked about");
+    assert!(again.contains("connection refused"), "{again}");
+    // an answer that isn't JSON leaves it to ask again
+    assert_eq!(e.apply_proof(s, "no idea", "claude").unwrap(), 0);
+    assert!(e.proof_prompt(s).unwrap().is_some());
+}
+
+#[tokio::test]
+async fn only_a_result_shown_under_that_to_do_proves_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("two.jsonl");
+    let s = "two";
+    let lines = [
+        claude_user(s, "Add a dark mode toggle"),
+        claude_tool(s, "Edit", serde_json::json!({"file_path":"src/theme.rs"})),
+        claude_result(s, "The file src/theme.rs has been updated.", false),
+        claude_agent(s, "Dark mode is in."),
+        claude_user(s, "Add a font size setting"),
+        claude_tool(s, "Edit", serde_json::json!({"file_path":"src/fonts.rs"})),
+        claude_result(s, "The file src/fonts.rs has been updated.", false),
+        claude_agent(s, "Font size is in."),
+    ];
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    let todos = e.ledger.todos(s).unwrap();
+    assert_eq!(todos.len(), 2, "{todos:?}");
+    let ev = |line: u64| {
+        vec![mimetic::ledger::Evidence {
+            note: "claimed: claude: said so".into(),
+            at: mimetic::model::Pointer {
+                path: path.clone(),
+                line,
+            },
+        }]
+    };
+    e.ledger.set_todo(todos[0].id, "claimed", &ev(4)).unwrap();
+    e.ledger.set_todo(todos[1].id, "claimed", &ev(8)).unwrap();
+
+    let prompt = e.proof_prompt(s).unwrap().expect("two claims to check");
+    let theme_ran = proof_number(&prompt, "Edit {");
+    let fonts = proof_number(&prompt, "src/fonts.rs has been updated");
+    // to-do 1 citing to-do 2's result, or a "ran" line rather than a result: neither counts
+    let answer = format!(
+        "[{{\"id\":1,\"status\":\"done\",\"proof\":{fonts},\"why\":\"x\"}},{{\"id\":2,\"status\":\"done\",\"proof\":{theme_ran},\"why\":\"x\"}}]"
+    );
+    assert_eq!(e.apply_proof(s, &answer, "claude").unwrap(), 0);
+    assert!(
+        e.ledger
+            .todos(s)
+            .unwrap()
+            .iter()
+            .all(|t| t.status == "claimed"),
+        "{:?}",
+        e.ledger.todos(s).unwrap()
+    );
+}
+
+#[tokio::test]
+async fn a_claim_with_nothing_that_led_to_it_is_settled_without_asking() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("bare.jsonl");
+    let s = "bare";
+    let lines = [
+        claude_user(s, "Write the release notes"),
+        claude_agent(s, "The release notes are written."),
+    ];
+    std::fs::write(&p, lines.join("\n") + "\n").unwrap();
+    let path = p.to_string_lossy().to_string();
+    let mut e = engine();
+    e.ingest_file(Harness::Claude, &path).await.unwrap();
+    claim(&e, s, &path, 2);
+    assert!(
+        e.proof_prompt(s).unwrap().is_none(),
+        "nothing to show, nothing asked"
+    );
+    // and it's checked: a pass in flight or not, it isn't planned again
+    assert!(e.proof_job(s).unwrap().is_none());
+}

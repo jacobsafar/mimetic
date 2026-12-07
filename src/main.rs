@@ -560,7 +560,60 @@ async fn review(s: &Shared, id: &str) -> Result<usize> {
         dir.join(format!("last-review-{}.txt", short(id))),
         format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
     );
-    Ok(changed + s.lock().await.apply_review(id, &ids, &answer, by)?)
+    let changed = changed + s.lock().await.apply_review(id, &ids, &answer, by)?;
+    // claims the judge saw no proof for: look where it may be, without holding up this answer
+    tokio::spawn(prove(s.clone(), id.to_string(), accounts));
+    Ok(changed)
+}
+
+/// The proof pass for a thread's claimed to-dos (see `Engine::proof_prompt`).
+async fn prove(s: Shared, id: String, accounts: Vec<mimetic::providers::Account>) {
+    // what to ask about, under the lock; the transcripts (some hundreds of MB) read without it
+    let job = match s.lock().await.proof_job(&id) {
+        Ok(Some(j)) => j,
+        Ok(None) => return,
+        Err(err) => {
+            eprintln!("mimetic: couldn't plan the proof question for {id}: {err:#}");
+            return;
+        }
+    };
+    let built = match tokio::task::spawn_blocking(move || mimetic::engine::build_proof(&job)).await
+    {
+        Ok(b) => b,
+        Err(err) => {
+            s.lock().await.proof_failed(&id);
+            eprintln!("mimetic: couldn't read the transcripts for proof in {id}: {err}");
+            return;
+        }
+    };
+    // the lock is let go before the result is looked at
+    let started = s.lock().await.start_proof(&id, built);
+    let prompt = match started {
+        Ok(Some(p)) => p,
+        Ok(None) => return,
+        Err(err) => {
+            s.lock().await.proof_failed(&id);
+            eprintln!("mimetic: couldn't start the proof question for {id}: {err:#}");
+            return;
+        }
+    };
+    match mimetic::judge_cli::ask_any(&accounts, &prompt).await {
+        Ok((answer, by)) => {
+            let _ = std::fs::write(
+                mimetic::judge_cli::workdir().join(format!("last-proof-{}.txt", short(&id))),
+                format!("{prompt}\n\n--- ANSWER ---\n{answer}"),
+            );
+            match s.lock().await.apply_proof(&id, &answer, by) {
+                Ok(n) if n > 0 => eprintln!("mimetic: found proof for {n} claimed to-dos in {id}"),
+                Ok(_) => {}
+                Err(err) => eprintln!("mimetic: couldn't apply the proof answer for {id}: {err:#}"),
+            }
+        }
+        Err(err) => {
+            s.lock().await.proof_failed(&id);
+            eprintln!("mimetic: the judge couldn't look for proof in {id}: {err:#}");
+        }
+    }
 }
 
 async fn t3_titles(shared: Shared) {
@@ -855,7 +908,7 @@ fn print_threads(threads: &[Thread]) {
             for e in &x.evidence {
                 println!(
                     "        proof: {}  ({}:{})",
-                    e.note,
+                    e.note.trim_start_matches(mimetic::engine::PROOF_MARK),
                     file_name(&e.at.path),
                     e.at.line
                 );
