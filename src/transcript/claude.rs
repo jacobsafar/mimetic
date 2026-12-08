@@ -498,9 +498,10 @@ pub fn pending_work_in(text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<St
 fn line_text(v: &Value) -> String {
     let mut out = block_text(v.pointer("/message/content"));
     for p in ["/attachment/prompt", "/content"] {
-        if let Some(s) = v.pointer(p).and_then(Value::as_str) {
+        let s = block_text(v.pointer(p));
+        if !s.is_empty() {
             out.push('\n');
-            out.push_str(s);
+            out.push_str(&s);
         }
     }
     out
@@ -546,6 +547,14 @@ fn pr_notes(text: &str) -> Vec<String> {
         .collect()
 }
 
+/// Whether message content holds an image block.
+fn has_image(c: Option<&Value>) -> bool {
+    c.and_then(Value::as_array).is_some_and(|a| {
+        a.iter()
+            .any(|b| b.get("type").and_then(Value::as_str) == Some("image"))
+    })
+}
+
 /// Whether a user-seat line is something you typed (now, or while the agent worked): not a tool
 /// result, a helper's report, T3 Code's note or another agent's message.
 fn typed_by_you(v: &Value) -> bool {
@@ -562,15 +571,20 @@ fn typed_by_you(v: &Value) -> bool {
             }) {
                 return false;
             }
+            // a screenshot you sent on its own is you writing too
+            if has_image(c) {
+                return true;
+            }
             block_text(c)
         }
         Some("attachment")
             if v.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command") =>
         {
-            match v.pointer("/attachment/prompt").and_then(Value::as_str) {
-                Some(p) => p.to_string(),
-                None => return false,
+            let p = v.pointer("/attachment/prompt");
+            if has_image(p) {
+                return true;
             }
+            block_text(p)
         }
         _ => return false,
     };

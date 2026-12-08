@@ -3382,6 +3382,11 @@ fn what_an_agent_waits_on_is_read_from_its_transcript() {
     assert!(pending_work_in(&text(&[typed]), now).is_empty());
     let queued = serde_json::json!({"type":"attachment","timestamp":ts(4),"attachment":{"type":"queued_command","prompt":"Also fix the footer"}});
     assert!(pending_work_in(&text(&[queued]), now).is_empty());
+    // queued as blocks, with a screenshot, or a screenshot alone
+    let blocks = serde_json::json!({"type":"attachment","timestamp":ts(4),"attachment":{"type":"queued_command","prompt":[{"type":"image","source":{}},{"type":"text","text":"Also fix the footer"}]}});
+    assert!(pending_work_in(&text(&[blocks]), now).is_empty());
+    let shot = serde_json::json!({"type":"user","timestamp":ts(4),"message":{"content":[{"type":"image","source":{}}]}});
+    assert!(pending_work_in(&text(&[shot]), now).is_empty());
     // a helper's report or a skill's text isn't you writing
     let meta = serde_json::json!({"type":"user","isMeta":true,"timestamp":ts(4),"message":{"content":"Base directory for this skill: /x"}});
     assert_eq!(pending_work_in(&text(&[meta]), now).len(), 4);
