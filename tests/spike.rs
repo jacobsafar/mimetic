@@ -3374,6 +3374,81 @@ fn what_an_agent_waits_on_is_read_from_its_transcript() {
     // a job never heard from again stops counting after two hours
     let later = now + chrono::Duration::hours(3);
     assert!(pending_work_in(&text(&[]), later).is_empty());
+    // T3 Code woke it about the PR: the stop after that is its answer
+    let update = serde_json::json!({"type":"user","timestamp":ts(5),"message":{"content":format!("Update on pull request #7 ({pr}), which T3 Code is watching for you:\n- All 1 required check passed on abc1234.\n\nLook into each item and act on it as your task requires. This PR stays linked and watched.")}});
+    assert!(!pending_work_in(&text(&[update]), now).contains(&pr.to_string()));
+    // you wrote since: what it left running doesn't hold back what you asked
+    let typed = serde_json::json!({"type":"user","timestamp":ts(4),"message":{"content":"Also fix the footer"}});
+    assert!(pending_work_in(&text(&[typed]), now).is_empty());
+    let queued = serde_json::json!({"type":"attachment","timestamp":ts(4),"attachment":{"type":"queued_command","prompt":"Also fix the footer"}});
+    assert!(pending_work_in(&text(&[queued]), now).is_empty());
+    // a helper's report or a skill's text isn't you writing
+    let meta = serde_json::json!({"type":"user","isMeta":true,"timestamp":ts(4),"message":{"content":"Base directory for this skill: /x"}});
+    assert_eq!(pending_work_in(&text(&[meta]), now).len(), 4);
+    // a persistent monitor never reports finished, so it isn't waited on
+    let watcher = serde_json::json!({"type":"user","timestamp":ts(3),"toolUseResult":{"taskId":"m2","timeoutMs":0,"persistent":true}});
+    assert!(!pending_work_in(&text(&[watcher]), now).contains(&"m2".to_string()));
+}
+
+#[test]
+fn a_waiting_answer_without_its_line_changes_nothing_it_shouldnt() {
+    use mimetic::engine::Seen;
+    use mimetic::ledger::Evidence;
+    use mimetic::model::Pointer;
+    let mut e = engine();
+    let a = e.ledger.add_todo("t", None, "Add dark mode").unwrap();
+    let b = e
+        .ledger
+        .add_todo("t", None, "Turn on the maps tools")
+        .unwrap();
+    let ev = |note: &str, line| Evidence {
+        note: note.into(),
+        at: Pointer {
+            path: "x.jsonl".into(),
+            line,
+        },
+    };
+    // a claim from before the lines shown, and a wait on a key said long ago
+    e.ledger
+        .set_todo(a, "claimed", &[ev("claimed: added it", 40)])
+        .unwrap();
+    e.ledger
+        .set_todo(
+            b,
+            "open",
+            &[ev(
+                "waiting: claude: needs a token (L41: send me a token)",
+                41,
+            )],
+        )
+        .unwrap();
+    let q = e.seen.entry("t".into()).or_default();
+    for line in 6000..6005 {
+        q.push_back(Seen {
+            at: None,
+            line,
+            kind: "assistant_message",
+            text: "working".into(),
+            verdict: "kept",
+            todo: None,
+        });
+    }
+    let (prompt, ids) = e.review_prompt("t").unwrap().unwrap();
+    assert!(
+        prompt.contains("[waiting] Turn on the maps tools"),
+        "{prompt}"
+    );
+    let answer = r#"[{"id":1,"status":"waiting"},{"id":2,"status":"waiting"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    let t = e.ledger.todos("t").unwrap();
+    assert_eq!(
+        t[0].status, "claimed",
+        "an uncited wait is just open: the old claim stands"
+    );
+    assert!(
+        mimetic::engine::is_waiting(&t[1]),
+        "the wait from a line no longer shown stands"
+    );
 }
 
 #[test]

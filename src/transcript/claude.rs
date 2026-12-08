@@ -382,14 +382,17 @@ pub fn mid_turn(path: &str) -> Option<bool> {
 }
 
 /// How long a background job or helper may stay unreported before Mimetic stops waiting on it
-/// (Claude Code stops a background command at 30 minutes by default, two hours at most).
+/// (a background command's own time limit is 30 minutes by default, two hours at most; a
+/// restart ends jobs without a report).
 const JOB_WAIT_MIN: i64 = 120;
 /// How long a pull request T3 Code watches for the agent counts as something it's waiting on.
-const WATCH_WAIT_MIN: i64 = 180;
+const WATCH_WAIT_MIN: i64 = 60;
 
 /// What the agent is still waiting on, by name: background commands, helpers and monitors it
-/// started that haven't reported back finished, and pull requests T3 Code is watching for it.
-/// Each wakes the agent when it's done, so a stop while any is pending isn't the end of its turn.
+/// started since you last wrote that haven't reported back finished, and pull requests T3 Code
+/// watches for it that haven't changed since. Each wakes the agent when it's done, so a stop
+/// while any is pending isn't the end of its turn. Your own message starts a new turn: what it
+/// left running before then doesn't hold back what you asked since.
 pub fn pending_work(path: &str) -> Vec<String> {
     tail(path, 4 * 1024 * 1024)
         .map(|t| pending_work_in(&t, chrono::Utc::now()))
@@ -430,6 +433,11 @@ pub fn pending_work_in(text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<St
                 }
             }
             Some("user") | Some("queue-operation") | Some("attachment") => {
+                if typed_by_you(&v) {
+                    jobs.clear();
+                    watches.clear();
+                    continue;
+                }
                 if let Some(r) = v.get("toolUseResult") {
                     // a command sent to the background, an async helper, a monitor
                     let started = r
@@ -439,7 +447,12 @@ pub fn pending_work_in(text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<St
                                 .then(|| r.get("agentId"))
                                 .flatten()
                         })
-                        .or_else(|| r.get("timeoutMs").and(r.get("taskId")))
+                        // a persistent monitor never reports finished: it isn't waited on
+                        .or_else(|| {
+                            (r.get("persistent").and_then(Value::as_bool) != Some(true))
+                                .then(|| r.get("timeoutMs").and(r.get("taskId")))
+                                .flatten()
+                        })
                         .and_then(Value::as_str);
                     if let Some(id) = started {
                         jobs.push((id.to_string(), at.to_string()));
@@ -455,7 +468,9 @@ pub fn pending_work_in(text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<St
                         jobs.retain(|(j, _)| j != &id);
                     }
                 }
-                for u in unwatched(&text) {
+                // T3 Code woke it about the PR (or stopped watching it): the stop after that is
+                // its answer, not a wait
+                for u in pr_notes(&text) {
                     watches.retain(|(w, _)| w != &u);
                 }
             }
@@ -512,20 +527,54 @@ fn task_reports(text: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Pull requests T3 Code says it stopped watching ("Pull request #12 (<url>) was merged …, so
-/// T3 Code stopped watching it.").
-fn unwatched(text: &str) -> Vec<String> {
-    text.split("Pull request #")
+/// Pull requests T3 Code told the agent about: "Update on pull request #12 (<url>), which T3
+/// Code is watching for you" or "Pull request #12 (<url>) was merged …, so T3 Code stopped
+/// watching it."
+fn pr_notes(text: &str) -> Vec<String> {
+    let t = text.trim_start();
+    if !(t.starts_with("Update on pull request #") || t.starts_with("Pull request #"))
+        || !t.contains("T3 Code")
+    {
+        return Vec::new();
+    }
+    t.split("ull request #")
         .skip(1)
         .filter_map(|s| {
-            let sentence = s.split_once("stopped watching it")?.0;
-            if !sentence.contains("T3 Code") {
-                return None;
-            }
-            let url = sentence.split_once('(')?.1.split_once(')')?.0;
+            let url = s.split_once('(')?.1.split_once(')')?.0;
             url.starts_with("https://").then(|| url.to_string())
         })
         .collect()
+}
+
+/// Whether a user-seat line is something you typed (now, or while the agent worked): not a tool
+/// result, a helper's report, T3 Code's note or another agent's message.
+fn typed_by_you(v: &Value) -> bool {
+    if v.get("toolUseResult").is_some() || v.get("isMeta").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
+    let text = match v.get("type").and_then(Value::as_str) {
+        Some("user") => {
+            let c = v.pointer("/message/content");
+            // a tool's result rides in the user's seat
+            if c.and_then(Value::as_array).is_some_and(|a| {
+                a.iter()
+                    .any(|b| b.get("type").and_then(Value::as_str) == Some("tool_result"))
+            }) {
+                return false;
+            }
+            block_text(c)
+        }
+        Some("attachment")
+            if v.pointer("/attachment/type").and_then(Value::as_str) == Some("queued_command") =>
+        {
+            match v.pointer("/attachment/prompt").and_then(Value::as_str) {
+                Some(p) => p.to_string(),
+                None => return false,
+            }
+        }
+        _ => return false,
+    };
+    !text.trim().is_empty() && matches!(user_kind(&text), Some(EventKind::UserPrompt { .. }))
 }
 
 /// The last report a background helper sent its parent (`<task-notification>` with its task id

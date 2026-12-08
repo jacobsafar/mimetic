@@ -755,9 +755,18 @@ impl Engine {
     /// The same, for a chat Mimetic may speak in (`sending`): what counts as already said is the
     /// last nudge it sent there, not a draft from before you turned sending on.
     pub fn on_stop_sending(&mut self, thread: &str, sending: bool) -> Result<Option<Nudge>> {
+        match self.stop_list(thread, sending)? {
+            StopList::Nudge(n) => Ok(Some(n)),
+            StopList::Quiet => Ok(None),
+            StopList::Yours(q) => self.wait_for_you(thread, &q),
+        }
+    }
+
+    /// `on_stop_sending`, saying what the stop comes to without acting on a hand-over to you.
+    fn stop_list(&mut self, thread: &str, sending: bool) -> Result<StopList> {
         let todos = self.ledger.todos(thread)?;
         if todos.is_empty() {
-            return Ok(None);
+            return Ok(StopList::Quiet);
         }
         let open: Vec<crate::ledger::Todo> = todos
             .iter()
@@ -768,7 +777,7 @@ impl Engine {
             self.ledger.set_state(thread, "done")?;
             self.ledger
                 .verdict(thread, "all_done", "Every to-do has proof.")?;
-            return Ok(None);
+            return Ok(StopList::Quiet);
         }
         self.ledger.set_state(thread, "would_nudge")?;
         // each ask is said once: the agent's answer is in the chat for you to read, and asking
@@ -794,27 +803,27 @@ impl Engine {
                 options: Vec::new(),
                 recommended: None,
             };
-            return self.wait_for_you(thread, &q);
+            return Ok(StopList::Yours(q));
         }
         let open: Vec<crate::ledger::Todo> = open
             .into_iter()
             .filter(|t| !ask_names(t).iter().any(|a| asked.contains(a.as_str())))
             .collect();
         if open.is_empty() {
-            return Ok(None);
+            return Ok(StopList::Quiet);
         }
         // a new ask waits until the last nudge is minutes old, unless you spoke since
         if let Some(v) = verdicts.iter().rev().find(|v| v.kind == said) {
             let spoke = self.ledger.you_spoke_since(thread, &v.at)?;
             let recent = minutes_since(&v.at).is_none_or(|m| m < REPEAT_AFTER_MIN);
             if !spoke && recent {
-                return Ok(None);
+                return Ok(StopList::Quiet);
             }
         }
         let remaining: Vec<String> = open.iter().map(|t| t.text.clone()).collect();
         let draft = draft_for(&open);
         self.ledger.verdict(thread, "would_nudge", &draft)?;
-        Ok(Some(Nudge {
+        Ok(StopList::Nudge(Nudge {
             thread: thread.to_string(),
             remaining,
             draft,
@@ -1137,7 +1146,8 @@ impl Engine {
                     })
                     .unwrap_or_default()
             };
-            p.push_str(&format!("{}. [{}] {}{}\n", i + 1, t.status, t.text, ev));
+            let status = if is_waiting(t) { "waiting" } else { &t.status };
+            p.push_str(&format!("{}. [{status}] {}{}\n", i + 1, t.text, ev));
             // once per to-do: the words around it, so it can be said to stand on its own
             if t.plain.is_none()
                 && let Some((.., msg)) = asked.iter().find(|a| a.0 == t.id)
@@ -1490,7 +1500,7 @@ impl Engine {
             let why = it.get("why").and_then(Value::as_str).unwrap_or("").trim();
             let line = it.get("line").and_then(Value::as_u64);
             let cited = line.and_then(|l| lines.get(&l));
-            let said = it.get("status").and_then(Value::as_str).unwrap_or("");
+            let mut said = it.get("status").and_then(Value::as_str).unwrap_or("");
             // proof the proof pass found (in a helper's transcript, or a run long before) stands,
             // even if it found it while this question was out; only a failed run, or a line
             // saying it didn't happen, cited against it undoes it
@@ -1505,6 +1515,14 @@ impl Engine {
             let answered = said == "answered";
             // it can't go on until you give it something: asking it again won't move it
             let waiting = said == "waiting" && cited.is_some_and(|s| s.kind == "assistant_message");
+            if said == "waiting" && !waiting {
+                // still waiting, on a line no longer shown: the note stands
+                if cited.is_none() && is_waiting(t) {
+                    continue;
+                }
+                // no line where the agent said so: it's an open to-do like any other
+                said = "open";
+            }
             let status = match said {
                 "not_a_todo" => "dropped",
                 "waiting" => "open",
@@ -1708,7 +1726,12 @@ impl Engine {
             }
             // it stopped to wait for its helpers, not because it's done: they report back and
             // it stops again, and that's when the list is checked
-            if !again && self.helpers_busy(&sid) {
+            let open_left = self
+                .ledger
+                .todos(&sid)?
+                .iter()
+                .any(|t| t.status != "done" && t.status != "dropped");
+            if !again && open_left && self.helpers_busy(&sid) {
                 return match asked {
                     Some(q) => self.wait_for_you(&sid, &q),
                     None => {
@@ -1721,15 +1744,17 @@ impl Engine {
                     }
                 };
             }
-            let mut n = match self.on_stop_sending(&sid, sending)? {
-                Some(n) => n,
+            let mut n = match self.stop_list(&sid, sending)? {
+                StopList::Nudge(n) => n,
                 // the nudge was already said: the question is yours
-                None => {
+                StopList::Quiet => {
                     return match asked {
                         Some(q) => self.wait_for_you(&sid, &q),
                         None => Ok(None),
                     };
                 }
+                // what's left needs something from you; its own question says it best
+                StopList::Yours(q) => return self.wait_for_you(&sid, &asked.unwrap_or(q)),
             };
             // you wrote minutes ago: you're in the chat and can read its answer yourself. The
             // nudge is held; in a T3 Code chat it goes later if you've stepped away (`due_held`)
@@ -2020,6 +2045,16 @@ fn ask_lines(draft: &str) -> Vec<&str> {
 }
 
 /// Whole minutes since an RFC 3339 time; None when it doesn't parse.
+/// What a stop comes to for the to-do list.
+enum StopList {
+    /// a nudge to say (or that would be said)
+    Nudge(Nudge),
+    /// nothing to say
+    Quiet,
+    /// what's left is waiting on you
+    Yours(crate::decide::Question),
+}
+
 /// The start of a judge's note on an open to-do the agent can't go on with until you give it
 /// something (a choice, a key, a sign-in, your go).
 pub const WAITING_MARK: &str = "waiting: ";
@@ -2221,6 +2256,7 @@ Your job is whether what the person asked for got done, not whether it shipped: 
 - answered: the to-do asks for something the agent hands over in its reply (ideas, names, options, an answer, an explanation, a plan, or a message or draft written for the person to send or paste), and an agent line below gives it. Cite that line. A reply that only says the work is done is claimed, not answered.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
 - waiting: not done because the agent needs something only the person can give first (a choice, a key or token, a sign-in, a payment, their go), and an agent line below says so. Cite that line.
+  A to-do shown [waiting] whose line is no longer shown stays waiting (answer waiting with no line) unless a line below shows the person gave what it needed or the agent went on with it.
 - open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done in lines not shown: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
 Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.
