@@ -70,6 +70,8 @@ const YOUR_TURN: &[&str] = &[
     "in your terminal",
     "then tell me",
     "and tell me",
+    "tell me, and i'll",
+    "tell me and i'll",
     "tell me when",
     "once you've",
     "once you have",
@@ -408,6 +410,7 @@ mod tests {
             "I couldn't run them.\n\nRun `cargo login` in your terminal and tell me when it's done.",
             "The site is live.\n\nTwo things are still waiting on you:\n- buy the test pack\n- refund it",
             "Built and passing. It's on a branch, waiting for your look before I open a PR.",
+            "The tools stay off until there are keys. To turn them on:\n1. Create a Mapbox token.\n2. Buy an Open-Meteo plan.\n3. Tell me, and I'll save both keys and switch the tools on.\n\nUntil then, calls to them return \"not enabled\".",
         ] {
             assert!(waiting_on_you(msg).is_some(), "{msg}");
         }

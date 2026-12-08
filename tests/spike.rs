@@ -3295,3 +3295,206 @@ async fn a_claim_with_nothing_that_led_to_it_is_settled_without_asking() {
     // and it's checked: a pass in flight or not, it isn't planned again
     assert!(e.proof_job(s).unwrap().is_none());
 }
+
+#[tokio::test]
+async fn a_stop_that_waits_on_background_work_is_not_nudged() {
+    let dir = tempfile::tempdir().unwrap();
+    let p = dir.path().join("bg.jsonl");
+    let now = chrono::Utc::now();
+    let ts = |m: i64| (now - chrono::Duration::minutes(m)).to_rfc3339();
+    let user = serde_json::json!({"type":"user","sessionId":"bg","timestamp":ts(9),"message":{"role":"user","content":"Add a cache for the menu"}});
+    let call = serde_json::json!({"type":"assistant","sessionId":"bg","timestamp":ts(8),"message":{"role":"assistant","stop_reason":"tool_use","content":[{"type":"tool_use","id":"tu1","name":"Bash","input":{"command":"cargo test","run_in_background":true}}]}});
+    let launched = serde_json::json!({"type":"user","sessionId":"bg","timestamp":ts(8),"toolUseResult":{"stdout":"","backgroundTaskId":"b1"},"message":{"role":"user","content":[{"type":"tool_result","tool_use_id":"tu1","content":"Command running in background with ID: b1."}]}});
+    let rest = serde_json::json!({"type":"assistant","sessionId":"bg","timestamp":ts(7),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"The tests are running; I'll continue when they report back."}]}});
+    std::fs::write(&p, format!("{user}\n{call}\n{launched}\n{rest}\n")).unwrap();
+    let mut e = engine();
+    e.ledger.set_watched(&["bg".to_string()]).unwrap();
+    e.ledger.set_sending("bg", true).unwrap();
+    let stop = serde_json::json!({"session_id":"bg","hook_event_name":"Stop","transcript_path":p.to_string_lossy(),"stop_hook_active":false});
+    assert!(e.on_hook(Harness::Claude, &stop).await.unwrap().is_none());
+    assert!(
+        !e.ledger
+            .verdicts("bg")
+            .unwrap()
+            .iter()
+            .any(|v| v.kind == "nudged" || v.kind == "would_nudge")
+    );
+    assert_eq!(
+        e.ledger.verdicts("bg").unwrap().last().unwrap().kind,
+        "busy"
+    );
+    // the job reports back, the agent answers and stops again: now the list is checked
+    let report = serde_json::json!({"type":"user","sessionId":"bg","timestamp":ts(2),"message":{"role":"user","content":"<task-notification>\n<task-id>b1</task-id>\n<status>completed</status>\n<summary>Background command \"cargo test\" completed (exit code 0)</summary>\n</task-notification>"}});
+    let done = serde_json::json!({"type":"assistant","sessionId":"bg","timestamp":ts(1),"message":{"role":"assistant","stop_reason":"end_turn","content":[{"type":"text","text":"The tests pass."}]}});
+    let mut f = std::fs::OpenOptions::new().append(true).open(&p).unwrap();
+    use std::io::Write;
+    writeln!(f, "{report}\n{done}").unwrap();
+    let n = e.on_hook(Harness::Claude, &stop).await.unwrap();
+    assert!(n.is_some_and(|n| n.send));
+}
+
+#[test]
+fn what_an_agent_waits_on_is_read_from_its_transcript() {
+    use mimetic::transcript::claude::pending_work_in;
+    let now = chrono::Utc::now();
+    let ts = |m: i64| (now - chrono::Duration::minutes(m)).to_rfc3339();
+    let pr = "https://github.com/example/app/pull/7";
+    let lines = [
+        // a command sent to the background, an async helper, a monitor
+        serde_json::json!({"type":"user","timestamp":ts(30),"toolUseResult":{"backgroundTaskId":"b1"}}),
+        serde_json::json!({"type":"user","timestamp":ts(30),"toolUseResult":{"isAsync":true,"status":"async_launched","agentId":"a1"}}),
+        serde_json::json!({"type":"user","timestamp":ts(30),"toolUseResult":{"taskId":"m1","timeoutMs":1800000}}),
+        // a helper that ran in the foreground isn't waited on
+        serde_json::json!({"type":"user","timestamp":ts(30),"toolUseResult":{"status":"completed","agentId":"a2"}}),
+        serde_json::json!({"type":"assistant","timestamp":ts(20),"message":{"content":[{"type":"tool_use","name":"mcp__t3-code__watch_pull_request","input":{"url":pr,"until":"merged"}}]}}),
+    ];
+    let text = |extra: &[serde_json::Value]| {
+        lines
+            .iter()
+            .chain(extra)
+            .map(|l| l.to_string())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let mut all = pending_work_in(&text(&[]), now);
+    all.sort();
+    assert_eq!(all, vec!["a1", "b1", pr, "m1"]);
+    let reports = [
+        // reports while it was busy are queued
+        serde_json::json!({"type":"attachment","timestamp":ts(10),"attachment":{"type":"queued_command","prompt":"<task-notification>\n<task-id>a1</task-id>\n<status>completed</status>\n</task-notification>"}}),
+        serde_json::json!({"type":"user","timestamp":ts(9),"message":{"content":"<task-notification>\n<task-id>b1</task-id>\n<status>killed</status>\n</task-notification>"}}),
+        // TaskStop
+        serde_json::json!({"type":"user","timestamp":ts(8),"toolUseResult":{"message":"Successfully stopped task: m1","task_id":"m1"}}),
+        serde_json::json!({"type":"user","timestamp":ts(5),"message":{"content":format!("Pull request #7 ({pr}) was merged into main by someone as abc1234, so T3 Code stopped watching it.")}}),
+    ];
+    assert!(pending_work_in(&text(&reports), now).is_empty());
+    // the agent stopped watching it itself
+    let unwatch = serde_json::json!({"type":"assistant","timestamp":ts(5),"message":{"content":[{"type":"tool_use","name":"mcp__t3-code__unwatch_pull_request","input":{"url":pr}}]}});
+    assert!(!pending_work_in(&text(&[unwatch]), now).contains(&pr.to_string()));
+    // a job never heard from again stops counting after two hours
+    let later = now + chrono::Duration::hours(3);
+    assert!(pending_work_in(&text(&[]), later).is_empty());
+    // T3 Code woke it about the PR: the stop after that is its answer
+    let update = serde_json::json!({"type":"user","timestamp":ts(5),"message":{"content":format!("Update on pull request #7 ({pr}), which T3 Code is watching for you:\n- All 1 required check passed on abc1234.\n\nLook into each item and act on it as your task requires. This PR stays linked and watched.")}});
+    assert!(!pending_work_in(&text(&[update]), now).contains(&pr.to_string()));
+    // you wrote since: what it left running doesn't hold back what you asked
+    let typed = serde_json::json!({"type":"user","timestamp":ts(4),"message":{"content":"Also fix the footer"}});
+    assert!(pending_work_in(&text(&[typed]), now).is_empty());
+    let queued = serde_json::json!({"type":"attachment","timestamp":ts(4),"attachment":{"type":"queued_command","prompt":"Also fix the footer"}});
+    assert!(pending_work_in(&text(&[queued]), now).is_empty());
+    // queued as blocks, with a screenshot, or a screenshot alone
+    let blocks = serde_json::json!({"type":"attachment","timestamp":ts(4),"attachment":{"type":"queued_command","prompt":[{"type":"image","source":{}},{"type":"text","text":"Also fix the footer"}]}});
+    assert!(pending_work_in(&text(&[blocks]), now).is_empty());
+    let shot = serde_json::json!({"type":"user","timestamp":ts(4),"message":{"content":[{"type":"image","source":{}}]}});
+    assert!(pending_work_in(&text(&[shot]), now).is_empty());
+    // a helper's report or a skill's text isn't you writing
+    let meta = serde_json::json!({"type":"user","isMeta":true,"timestamp":ts(4),"message":{"content":"Base directory for this skill: /x"}});
+    assert_eq!(pending_work_in(&text(&[meta]), now).len(), 4);
+    // a persistent monitor never reports finished, so it isn't waited on
+    let watcher = serde_json::json!({"type":"user","timestamp":ts(3),"toolUseResult":{"taskId":"m2","timeoutMs":0,"persistent":true}});
+    assert!(!pending_work_in(&text(&[watcher]), now).contains(&"m2".to_string()));
+}
+
+#[test]
+fn a_waiting_answer_without_its_line_changes_nothing_it_shouldnt() {
+    use mimetic::engine::Seen;
+    use mimetic::ledger::Evidence;
+    use mimetic::model::Pointer;
+    let mut e = engine();
+    let a = e.ledger.add_todo("t", None, "Add dark mode").unwrap();
+    let b = e
+        .ledger
+        .add_todo("t", None, "Turn on the maps tools")
+        .unwrap();
+    let ev = |note: &str, line| Evidence {
+        note: note.into(),
+        at: Pointer {
+            path: "x.jsonl".into(),
+            line,
+        },
+    };
+    // a claim from before the lines shown, and a wait on a key said long ago
+    e.ledger
+        .set_todo(a, "claimed", &[ev("claimed: added it", 40)])
+        .unwrap();
+    e.ledger
+        .set_todo(
+            b,
+            "open",
+            &[ev(
+                "waiting: claude: needs a token (L41: send me a token)",
+                41,
+            )],
+        )
+        .unwrap();
+    let q = e.seen.entry("t".into()).or_default();
+    for line in 6000..6005 {
+        q.push_back(Seen {
+            at: None,
+            line,
+            kind: "assistant_message",
+            text: "working".into(),
+            verdict: "kept",
+            todo: None,
+        });
+    }
+    let (prompt, ids) = e.review_prompt("t").unwrap().unwrap();
+    assert!(
+        prompt.contains("[waiting] Turn on the maps tools"),
+        "{prompt}"
+    );
+    let answer = r#"[{"id":1,"status":"waiting"},{"id":2,"status":"waiting"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    let t = e.ledger.todos("t").unwrap();
+    assert_eq!(
+        t[0].status, "claimed",
+        "an uncited wait is just open: the old claim stands"
+    );
+    assert!(
+        mimetic::engine::is_waiting(&t[1]),
+        "the wait from a line no longer shown stands"
+    );
+}
+
+#[test]
+fn a_todo_waiting_on_you_is_not_nudged() {
+    use mimetic::engine::Seen;
+    let at = mimetic::model::Pointer {
+        path: "x.jsonl".into(),
+        line: 1,
+    };
+    let mut e = engine();
+    let p = e
+        .ledger
+        .add_prompt("t", "turn on the maps tools", &at)
+        .unwrap()
+        .unwrap();
+    e.ledger
+        .add_todo("t", Some(p), "turn on the maps tools")
+        .unwrap();
+    e.seen.entry("t".into()).or_default().push_back(Seen {
+        at: None,
+        line: 40,
+        kind: "assistant_message",
+        text: "The tools stay off until there are keys. Create a Mapbox token, then tell me, and I'll switch them on.".into(),
+        verdict: "kept",
+        todo: None,
+    });
+    let (prompt, ids) = e.review_prompt("t").unwrap().unwrap();
+    assert!(prompt.contains("- waiting:"), "{prompt}");
+    let answer = r#"[{"id":1,"status":"waiting","line":40,"why":"needs a Mapbox token from you"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    let t = &e.ledger.todos("t").unwrap()[0];
+    assert_eq!(t.status, "open");
+    assert!(mimetic::engine::is_waiting(t));
+    // nothing to say: it's yours, so the chat waits on you
+    assert!(e.on_stop_sending("t", true).unwrap().is_none());
+    let v = e.ledger.verdicts("t").unwrap();
+    let last = v.last().unwrap();
+    assert_eq!(last.kind, "needs_you");
+    assert!(last.detail.contains("Mapbox token"), "{}", last.detail);
+    // once the judge sees it open again, it's asked about
+    let answer = r#"[{"id":1,"status":"open"}]"#;
+    e.apply_review("t", &ids, answer, "claude").unwrap();
+    assert!(e.on_stop_sending("t", true).unwrap().is_some());
+}
