@@ -381,6 +381,153 @@ pub fn mid_turn(path: &str) -> Option<bool> {
     None
 }
 
+/// How long a background job or helper may stay unreported before Mimetic stops waiting on it
+/// (Claude Code stops a background command at 30 minutes by default, two hours at most).
+const JOB_WAIT_MIN: i64 = 120;
+/// How long a pull request T3 Code watches for the agent counts as something it's waiting on.
+const WATCH_WAIT_MIN: i64 = 180;
+
+/// What the agent is still waiting on, by name: background commands, helpers and monitors it
+/// started that haven't reported back finished, and pull requests T3 Code is watching for it.
+/// Each wakes the agent when it's done, so a stop while any is pending isn't the end of its turn.
+pub fn pending_work(path: &str) -> Vec<String> {
+    tail(path, 4 * 1024 * 1024)
+        .map(|t| pending_work_in(&t, chrono::Utc::now()))
+        .unwrap_or_default()
+}
+
+/// `pending_work` over a transcript's text, as of `now`.
+pub fn pending_work_in(text: &str, now: chrono::DateTime<chrono::Utc>) -> Vec<String> {
+    // name → when it started
+    let mut jobs: Vec<(String, String)> = Vec::new();
+    let mut watches: Vec<(String, String)> = Vec::new();
+    for line in text.lines() {
+        let Ok(v) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        let at = v.get("timestamp").and_then(Value::as_str).unwrap_or("");
+        match v.get("type").and_then(Value::as_str) {
+            Some("assistant") => {
+                let calls = v.pointer("/message/content").and_then(Value::as_array);
+                for c in calls.into_iter().flatten() {
+                    if c.get("type").and_then(Value::as_str) != Some("tool_use") {
+                        continue;
+                    }
+                    let name = c.get("name").and_then(Value::as_str).unwrap_or("");
+                    let url = c.pointer("/input/url").and_then(Value::as_str);
+                    if name.ends_with("unwatch_pull_request") {
+                        let mut urls: Vec<&str> = url.into_iter().collect();
+                        if let Some(a) = c.pointer("/input/urls").and_then(Value::as_array) {
+                            urls.extend(a.iter().filter_map(Value::as_str));
+                        }
+                        watches.retain(|(u, _)| !urls.contains(&u.as_str()));
+                    } else if name.ends_with("watch_pull_request")
+                        && let Some(u) = url
+                    {
+                        watches.retain(|(w, _)| w != u);
+                        watches.push((u.to_string(), at.to_string()));
+                    }
+                }
+            }
+            Some("user") | Some("queue-operation") | Some("attachment") => {
+                if let Some(r) = v.get("toolUseResult") {
+                    // a command sent to the background, an async helper, a monitor
+                    let started = r
+                        .get("backgroundTaskId")
+                        .or_else(|| {
+                            (r.get("status").and_then(Value::as_str) == Some("async_launched"))
+                                .then(|| r.get("agentId"))
+                                .flatten()
+                        })
+                        .or_else(|| r.get("timeoutMs").and(r.get("taskId")))
+                        .and_then(Value::as_str);
+                    if let Some(id) = started {
+                        jobs.push((id.to_string(), at.to_string()));
+                    }
+                    // TaskStop
+                    if let Some(id) = r.get("task_id").and_then(Value::as_str) {
+                        jobs.retain(|(j, _)| j != id);
+                    }
+                }
+                let text = line_text(&v);
+                for (id, status) in task_reports(&text) {
+                    if status != "running" {
+                        jobs.retain(|(j, _)| j != &id);
+                    }
+                }
+                for u in unwatched(&text) {
+                    watches.retain(|(w, _)| w != &u);
+                }
+            }
+            _ => {}
+        }
+    }
+    let fresh = |at: &str, cap: i64| {
+        chrono::DateTime::parse_from_rfc3339(at)
+            .is_ok_and(|t| (now - t.with_timezone(&chrono::Utc)).num_minutes() < cap)
+    };
+    jobs.into_iter()
+        .filter(|(_, at)| fresh(at, JOB_WAIT_MIN))
+        .map(|(id, _)| id)
+        .chain(
+            watches
+                .into_iter()
+                .filter(|(_, at)| fresh(at, WATCH_WAIT_MIN))
+                .map(|(u, _)| u),
+        )
+        .collect()
+}
+
+/// The text of a message line, wherever Claude Code put it: a message's content, a queued
+/// prompt, or a queue operation's content.
+fn line_text(v: &Value) -> String {
+    let mut out = block_text(v.pointer("/message/content"));
+    for p in ["/attachment/prompt", "/content"] {
+        if let Some(s) = v.pointer(p).and_then(Value::as_str) {
+            out.push('\n');
+            out.push_str(s);
+        }
+    }
+    out
+}
+
+/// Each `<task-notification>` in a message: its task id and status.
+fn task_reports(text: &str) -> Vec<(String, String)> {
+    text.split("<task-notification>")
+        .skip(1)
+        .filter_map(|r| {
+            let r = r.split("</task-notification>").next()?;
+            let field = |tag: &str| {
+                Some(
+                    r.split_once(&format!("<{tag}>"))?
+                        .1
+                        .split_once(&format!("</{tag}>"))?
+                        .0
+                        .trim()
+                        .to_string(),
+                )
+            };
+            Some((field("task-id")?, field("status")?))
+        })
+        .collect()
+}
+
+/// Pull requests T3 Code says it stopped watching ("Pull request #12 (<url>) was merged …, so
+/// T3 Code stopped watching it.").
+fn unwatched(text: &str) -> Vec<String> {
+    text.split("Pull request #")
+        .skip(1)
+        .filter_map(|s| {
+            let sentence = s.split_once("stopped watching it")?.0;
+            if !sentence.contains("T3 Code") {
+                return None;
+            }
+            let url = sentence.split_once('(')?.1.split_once(')')?.0;
+            url.starts_with("https://").then(|| url.to_string())
+        })
+        .collect()
+}
+
 /// The last report a background helper sent its parent (`<task-notification>` with its task id
 /// in the parent's transcript): its status ("completed", "killed", …) and when it arrived.
 pub fn last_report(parent: &str, task_id: &str) -> Option<(String, String)> {

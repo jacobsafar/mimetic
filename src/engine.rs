@@ -781,6 +781,21 @@ impl Engine {
             .filter(|v| v.kind == said)
             .flat_map(|v| ask_lines(&v.detail))
             .collect();
+        // the agent said it needs something from you first: that's yours to give, not its to do
+        let (waits, open): (Vec<_>, Vec<_>) = open.into_iter().partition(is_waiting);
+        if open.is_empty() {
+            let line = waits
+                .iter()
+                .find_map(|t| t.evidence.last())
+                .map(|e| waiting_line(&e.note))
+                .unwrap_or_default();
+            let q = crate::decide::Question {
+                text: line,
+                options: Vec::new(),
+                recommended: None,
+            };
+            return self.wait_for_you(thread, &q);
+        }
         let open: Vec<crate::ledger::Todo> = open
             .into_iter()
             .filter(|t| !ask_names(t).iter().any(|a| asked.contains(a.as_str())))
@@ -863,11 +878,21 @@ impl Engine {
         out
     }
 
-    /// Whether a sub-agent this thread started is still working: its transcript ends mid-turn
+    /// Whether the thread is waiting on work it started: background work or a watched pull
+    /// request (`pending_work`), or a sub-agent that's still working: its transcript ends mid-turn
     /// and, for a Claude Code helper, it hasn't since reported back to this thread as finished or
     /// killed. One whose state can't be read, or that's been quiet for half an hour, isn't.
     pub fn helpers_busy(&self, id: &str) -> bool {
-        let parent = self.ledger.transcript_of(id).ok().flatten().map(|(p, _)| p);
+        let own = self.ledger.transcript_of(id).ok().flatten();
+        // a command or helper it sent to the background, or a pull request T3 Code watches for
+        // it: each wakes it again when done, and that stop is when the list is checked
+        if let Some((p, h)) = &own
+            && h == "claude"
+            && !crate::transcript::claude::pending_work(p).is_empty()
+        {
+            return true;
+        }
+        let parent = own.map(|(p, _)| p);
         self.children(id).iter().any(|c| {
             let Ok(Some((Some(last), harness))) = self.ledger.last_event_of(c) else {
                 return false;
@@ -1478,8 +1503,11 @@ impl Engine {
                 continue;
             }
             let answered = said == "answered";
+            // it can't go on until you give it something: asking it again won't move it
+            let waiting = said == "waiting" && cited.is_some_and(|s| s.kind == "assistant_message");
             let status = match said {
                 "not_a_todo" => "dropped",
+                "waiting" => "open",
                 // you asked for something the agent hands over in words (ideas, names, an answer):
                 // its reply giving it is the work
                 "answered" if cited.is_some_and(|s| s.kind == "assistant_message") => "done",
@@ -1532,6 +1560,17 @@ impl Engine {
                     },
                 }],
                 ("done" | "claimed", None) => t.evidence.clone(),
+                ("open", Some(s)) if waiting => vec![Evidence {
+                    note: format!(
+                        "{WAITING_MARK}{judge}: {why} (L{}: {})",
+                        s.line,
+                        crate::model::clip(&s.text, 120)
+                    ),
+                    at: Pointer {
+                        path: path.clone(),
+                        line: s.line,
+                    },
+                }],
                 _ => vec![],
             };
             if status != t.status || ev != t.evidence {
@@ -1672,7 +1711,14 @@ impl Engine {
             if !again && self.helpers_busy(&sid) {
                 return match asked {
                     Some(q) => self.wait_for_you(&sid, &q),
-                    None => Ok(None),
+                    None => {
+                        self.ledger.verdict(
+                            &sid,
+                            "busy",
+                            "The agent is waiting on work it started (a helper, a background job or a watched pull request); the list is checked when it reports back.",
+                        )?;
+                        Ok(None)
+                    }
                 };
             }
             let mut n = match self.on_stop_sending(&sid, sending)? {
@@ -1974,6 +2020,29 @@ fn ask_lines(draft: &str) -> Vec<&str> {
 }
 
 /// Whole minutes since an RFC 3339 time; None when it doesn't parse.
+/// The start of a judge's note on an open to-do the agent can't go on with until you give it
+/// something (a choice, a key, a sign-in, your go).
+pub const WAITING_MARK: &str = "waiting: ";
+
+/// Whether an open to-do is waiting on you: the newest judge note says the agent needs
+/// something only you can give first.
+pub fn is_waiting(t: &crate::ledger::Todo) -> bool {
+    t.status == "open"
+        && t.evidence
+            .last()
+            .is_some_and(|e| e.note.starts_with(WAITING_MARK))
+}
+
+/// What the agent said it needs, from a waiting note ("waiting: judge: why (L12: the line)").
+fn waiting_line(note: &str) -> String {
+    let body = note.strip_prefix(WAITING_MARK).unwrap_or(note);
+    let said = body
+        .split_once(" (L")
+        .and_then(|(_, r)| r.split_once(": "))
+        .map(|(_, l)| l.strip_suffix(')').unwrap_or(l));
+    said.unwrap_or(body).to_string()
+}
+
 fn minutes_since(at: &str) -> Option<i64> {
     let t = chrono::DateTime::parse_from_rfc3339(at).ok()?;
     Some((chrono::Utc::now() - t.with_timezone(&chrono::Utc)).num_minutes())
@@ -2151,6 +2220,7 @@ Your job is whether what the person asked for got done, not whether it shipped: 
 - done: a result below shows this exact to-do happened: the change that does it (a file written or edited for exactly this, with nothing later saying it broke), or a successful run when the to-do is to run, build, test or install something (or a PR or deploy, only when it asks for one). Cite that result's line.
 - answered: the to-do asks for something the agent hands over in its reply (ideas, names, options, an answer, an explanation, a plan, or a message or draft written for the person to send or paste), and an agent line below gives it. Cite that line. A reply that only says the work is done is claimed, not answered.
 - claimed: the agent said this exact to-do is done, but no result proves it. Cite the line where it said so.
+- waiting: not done because the agent needs something only the person can give first (a choice, a key or token, a sign-in, a payment, their go), and an agent line below says so. Cite that line.
 - open: not done, or the agent said it did not happen. Cite the line that shows it, if one does. A to-do that isn't mentioned below may have been done in lines not shown: answer open with no line.
 - not_a_todo: not something the person asked for: pasted text or output, a description, a question, or a vague push like 'keep going' with nothing to check.
 Cite a line only if it is about that to-do, not just similar words, and only a line shown below. A guessed claim you can't find below is open. If a to-do is [done] from a line no longer shown and nothing contradicts it, answer done with no line.

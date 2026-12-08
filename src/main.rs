@@ -906,9 +906,15 @@ fn print_threads(threads: &[Thread]) {
             };
             println!("  [{mark}] {}", x.text);
             for e in &x.evidence {
+                let (label, note) = match e.note.strip_prefix(mimetic::engine::WAITING_MARK) {
+                    Some(n) => ("needs you", n),
+                    None => (
+                        "proof",
+                        e.note.trim_start_matches(mimetic::engine::PROOF_MARK),
+                    ),
+                };
                 println!(
-                    "        proof: {}  ({}:{})",
-                    e.note.trim_start_matches(mimetic::engine::PROOF_MARK),
+                    "        {label}: {note}  ({}:{})",
                     file_name(&e.at.path),
                     e.at.line
                 );
